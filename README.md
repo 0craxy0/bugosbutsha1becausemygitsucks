@@ -1,36 +1,47 @@
 # BarOS
 
-BarOS is a personal hobby operating system project. Right now it is a UEFI
-boot stage that draws a liquid-glass desktop. It is not a kernel yet.
+BarOS is a personal hobby operating system for x86_64 PCs. It boots under
+UEFI, leaves the firmware behind and runs its own kernel: memory protection,
+preemptive processes, a window manager with frosted-glass windows, and a few
+built-in apps.
 
 ## Current state
 
-**Implemented, and checked on the host and by building:**
+**Implemented, and checked by booting in QEMU + OVMF (UEFI):**
 
-- An x86_64 UEFI application (`src/`). It does the following:
-  1. Validates the firmware's system, boot-services and runtime-services tables.
-  2. Disables the UEFI boot-manager watchdog, which would otherwise reset the
-     machine about 5 minutes after boot.
-  3. Switches to the largest graphics (GOP) mode up to 1920x1200. It needs at
-     least 800x600.
-  4. Paints the desktop, described under [Design](#design).
-  5. Idles with `hlt`. It moves a cursor if the firmware exposes a tablet
-     (absolute) or mouse (relative) pointer, and redraws the clock when the
-     minute changes.
-- A text fallback. If graphics are unusable (no GOP, a screen smaller than
-  800x600, or out of memory), BarOS prints why on the UEFI console and halts.
-- `tools/mkimage.py`, which builds a bootable **ISO** or **VHD** and reads it
-  back to check it.
-- `tools/preview`, which renders the real desktop code on Windows/Linux to a
-  BMP and runs the renderer's unit tests.
+- **Boot stage** (`src/main.rs`): picks the largest graphics mode up to
+  1920x1200 (minimum 800x600), reserves the kernel heap, and calls
+  ExitBootServices. Anything that fails before that prints a reason on the
+  UEFI console.
+- **Kernel core**: own GDT/TSS/IDT, 8259 PIC and 100 Hz PIT, its own page
+  tables (identity-mapped kernel, separate address space per process), frame
+  allocator, heap allocator, a COM1 debug log and a panic screen.
+- **Drivers**: PS/2 keyboard (US layout) and mouse, CMOS real-time clock.
+- **Processes**: user programs are ELF files built from `user/` and embedded
+  in the image. They run in ring 3, are preempted every 10 ms, and call the
+  kernel with `int 0x80` (exit, write, read key, yield, sleep, uptime, pid).
+  A process that faults (for example by touching kernel memory) is stopped
+  with "Segmentation fault"; the rest of the system keeps running.
+- **Desktop**: the glass clock over water caustics, now with a launcher in
+  the frosted lens, windows you can drag, focus and close, and a cursor.
+- **Apps**:
+  - **Terminal**: `help`, `clear`, `echo`, `date`, `uptime`, `mem`, `ps`,
+    `programs`, `run NAME` (or just `NAME`), `kill PID`, `open APP`,
+    `reboot`, `shutdown`. Ctrl+C stops the running program.
+  - **Notes**: a scratch pad (kept in memory only).
+  - **System monitor**: uptime, memory, CPU use per process.
+- **Programs** (`user/src/bin`): `hello`, `ask`, `countdown`, `primes` (runs
+  until Ctrl+C, to show preemption) and `crash` (shows memory protection).
 
-**Not verified yet:** booting in VirtualBox or on real hardware. No VM is
-installed on the development machine. The pointer code and GOP mode switching
-are untested against real firmware.
+**Not verified yet:** this kernel in VirtualBox or on real hardware (the
+previous, firmware-only desktop did boot in VirtualBox).
 
-**Not implemented:** everything a kernel does. BarOS never exits boot
-services. It has no memory manager, interrupt handling, drivers, scheduler,
-storage or apps. There is no launcher, because there is nothing to launch.
+**Not implemented:** disks and files, networking, USB input (PS/2 only),
+SMP, sound, saving notes, and ACPI (shutdown uses an emulator shortcut).
+
+Keys: **F1** Terminal, **F2** Notes, **F3** System monitor, **Alt+F4** closes
+the focused window. Click the launcher entries, drag windows by their title
+bar, click **x** to close.
 
 ## Design
 
@@ -39,8 +50,11 @@ Direction: **optical lens glass**.
 - **The clock is the hero.** Each numeral is a thick glass lens that refracts
   procedurally generated water caustics behind it.
 - **The date** sits beneath the clock.
-- **The status lens** is one frosted panel in the bottom-left. It shows the
-  boot stage, resolution, paint time, firmware and pointer.
+- **The launcher lens** is one frosted panel in the bottom-left: the apps,
+  their keys, the resolution and memory.
+- **Windows** are frosted glass (blurred wallpaper, tinted) with a 1 px lit
+  rim, anti-aliased corners and a soft shadow. The compositor redraws only
+  changed rectangles; the blur is computed once at boot.
 
 | Token | Value | Use |
 | --- | --- | --- |
@@ -61,15 +75,14 @@ How the glass works (`src/gfx.rs`):
   one sample.
 
 All rendering uses integer/fixed-point math, because the UEFI target uses
-soft-float. A 1920x1080 frame paints in about 70 ms on the development host.
-Measured inside a VM the number will differ; the status lens shows the real
-figure.
+soft-float. A 1920x1080 desktop paints in about 70 ms on the development host.
 
 ## Prerequisites
 
 - Rust via [rustup](https://rustup.rs). `rust-toolchain.toml` pins Rust
-  **1.99.1** and the `x86_64-unknown-uefi` target; rustup installs both on
-  first use. Linking uses Rust's bundled `rust-lld`.
+  **1.99.1** with the `x86_64-unknown-uefi` (kernel) and `x86_64-unknown-none`
+  (user programs) targets; rustup installs them on first use. Linking uses
+  Rust's bundled `rust-lld`. `build.rs` builds `user/` automatically.
 - Python **3.8+** (standard library only) to build images.
 - VirtualBox (or any x86_64 UEFI machine) to run it.
 - Optional, for `tools/preview`: a host Rust linker. On Windows that is the
@@ -96,8 +109,8 @@ output is byte-for-byte reproducible.
 ## Run in VirtualBox
 
 1. Create a VM with type **Other** and version **Other/Unknown (64-bit)**.
-   Give it at least **128 MB** of RAM: the desktop's buffers take about 40 MB
-   at 1920x1200.
+   Give it at least **256 MB** of RAM: the kernel reserves 64 MB plus six
+   screen-sized buffers (about 55 MB at 1920x1200).
 2. Under **Settings → System → Motherboard**, tick **Enable EFI**. This is
    required.
 3. Under **Settings → Display**, use the **VMSVGA** controller and 16 MB or
@@ -105,13 +118,16 @@ output is byte-for-byte reproducible.
 4. Attach the image:
    - ISO: **Settings → Storage**, add it to the optical drive.
    - VHD: attach it as an existing hard disk.
-5. Start the VM.
+5. Under **Settings → System → Motherboard**, set **Pointing Device** to
+   **PS/2 Mouse**. BarOS has no USB driver, so the default USB tablet does
+   not move its cursor.
+6. Start the VM.
 
 To turn on EFI from the command line instead (VM powered off; use your VM's
 name):
 
 ```powershell
-& "C:\Program Files\Oracle\VirtualBox\VBoxManage.exe" modifyvm "BarOS" --firmware efi
+& "C:\Program Files\Oracle\VirtualBox\VBoxManage.exe" modifyvm "BarOS" --firmware efi --mouse ps2 --memory 256
 ```
 
 Troubleshooting:
@@ -121,7 +137,21 @@ Troubleshooting:
 | "BarOS needs UEFI firmware..." | EFI is off. Tick **Enable EFI** (step 2). |
 | "No bootable medium found" | EFI is off and the VM never read the ISO. Check the ISO is attached and Optical is in the boot order. |
 | EFI is on, but no BarOS and no hint (boot menu, shell or error) | The VM type is 32-bit (for example plain **Other/Unknown**), so VirtualBox runs 32-bit UEFI, which cannot load BarOS. Set the version to **Other/Unknown (64-bit)**, or run `VBoxManage modifyvm "<vm>" --ostype Other_64 --long-mode on`. |
-| A text message from BarOS | The desktop could not start; the message says why. |
+| A text message from BarOS | BarOS could not start; the message says why. |
+| The desktop shows, but the mouse does nothing | The VM uses a USB tablet. Set the pointing device to PS/2 Mouse (step 5). |
+| "BarOS stopped: kernel panic" | A kernel bug. The message (and COM1, if attached) says where. |
+
+## Run in QEMU
+
+```sh
+qemu-system-x86_64 -m 512 -cdrom build/baros.iso \
+  -drive if=pflash,format=raw,readonly=on,file=/usr/share/ovmf/OVMF.fd \
+  -serial stdio
+```
+
+The firmware path differs per system (`edk2-x86_64-code.fd` on Windows
+installs of QEMU). The kernel logs boot steps and process exits to COM1, which
+`-serial stdio` shows in the terminal.
 
 ## Preview and tests on the host
 
@@ -132,31 +162,44 @@ cargo run --release -- 1280 800 ../../build/preview.bmp
 ```
 
 The preview compiles the same `src/gfx.rs`, `src/font.rs` and
-`src/desktop.rs` the boot image uses. Debug builds (`cargo run` without
-`--release`) also check the renderer's internal assertions.
+`src/desktop.rs` the boot image uses, and the tests also cover the kernel's
+heap allocator (`src/heap.rs`) and input decoding (`src/keymap.rs`). Debug
+builds (`cargo run` without `--release`) also check internal assertions.
 
 ## Layout
 
 | Path | Purpose |
 | --- | --- |
-| `src/main.rs` | UEFI entry point, boot flow, idle loop, text fallback |
-| `src/uefi.rs` | The only code that touches firmware tables and protocols |
-| `src/gfx.rs` | Integer renderer: blending, shapes, blur, lens glass, text |
-| `src/font.rs` | Compile-time-validated bitmap fonts |
-| `src/desktop.rs` | Desktop layout, caustics wallpaper, clock, status lens, cursor |
+| `src/main.rs` | UEFI entry point and boot stage (the only user of `uefi.rs`) |
+| `src/uefi.rs` | Firmware tables, GOP, memory map, ExitBootServices |
+| `src/kernel.rs` | Kernel entry, interrupt dispatcher, panic screen |
+| `src/arch.rs` | GDT/TSS, IDT and interrupt stubs, PIC, PIT, port I/O |
+| `src/mem.rs` | Frame allocator, page tables, kernel heap wiring |
+| `src/heap.rs` | First-fit heap allocator (pure logic, host-tested) |
+| `src/task.rs` | Scheduler, ELF loader, system calls |
+| `src/ps2.rs`, `src/keymap.rs` | PS/2 controller; scancode and mouse decoding |
+| `src/rtc.rs`, `src/serial.rs` | Real-time clock; COM1 log |
+| `src/wm.rs` | Window manager and compositor (the kernel's UI loop) |
+| `src/apps.rs` | Terminal, Notes, System monitor |
+| `src/programs.rs` | Table of embedded user programs |
+| `src/gfx.rs`, `src/font.rs`, `src/desktop.rs` | Renderer, fonts, desktop scene |
+| `user/` | User-space runtime (`baros` crate) and programs |
+| `build.rs` | Builds `user/` and hands the binaries to `programs.rs` |
 | `assets/fonts/` | Generated glyph atlases and the Inter license |
 | `tools/mkimage.py` | Builds and self-checks the ISO/VHD |
 | `tools/mkfont.py` | Rasterizes a TrueType font into the atlas format |
-| `tools/preview/` | Host-side preview renderer and unit tests |
+| `tools/preview/` | Host-side desktop preview and unit tests |
 
 ## Known limitations
 
-- Panics halt silently.
-- Text is ASCII only.
-- The cursor's mouse sensitivity is a fixed guess.
-- The clock shows the RTC's time as-is: no time-zone handling.
-- Clock digits are proportional, so the clock width shifts slightly as
-  minutes change.
+- Single CPU; no SMP.
+- Text is ASCII only, keyboard layout is US.
+- Mouse sensitivity is the raw PS/2 rate (no acceleration).
+- The clock shows the RTC's time as-is: no time zones; the year assumes 20xx.
+- Shutdown writes the ACPI sleep ports QEMU and VirtualBox use; on real
+  hardware it does nothing yet (no ACPI table parsing). Reboot uses the
+  keyboard controller and works everywhere that has one.
+- Programs are embedded at build time; there is no file system.
 
 ## Fonts
 
