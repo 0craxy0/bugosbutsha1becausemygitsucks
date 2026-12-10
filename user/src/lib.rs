@@ -88,7 +88,8 @@ pub fn read(buf: &mut [u8]) -> usize {
     }
 }
 
-/// Like `read`, but returns 0 at once when no input is waiting.
+/// Input from this program's own window (keys, pointer records); returns 0
+/// at once when none is waiting. Terminal input comes through `read`.
 pub fn poll(buf: &mut [u8]) -> usize {
     match syscall(SYS_POLL, buf.as_mut_ptr() as u64, buf.len() as u64) {
         u64::MAX => 0,
@@ -96,7 +97,7 @@ pub fn poll(buf: &mut [u8]) -> usize {
     }
 }
 
-/// Keys as a program's own window delivers them through `read`/`poll`.
+/// Keys as a program's own window delivers them through `poll` / `Events`.
 pub mod keys {
     pub const ESCAPE: u8 = 27;
     pub const UP: u8 = 0x80;
@@ -105,8 +106,60 @@ pub mod keys {
     pub const RIGHT: u8 = 0x83;
 }
 
+/// What a program's own window sends it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Event {
+    /// ASCII, or one of `keys::*`.
+    Key(u8),
+    /// Button pressed, dragged, released, at (x, y) in the window.
+    Down(u16, u16),
+    Move(u16, u16),
+    Up(u16, u16),
+}
+
+/// Decodes window input (keys and 5-byte pointer records) without blocking.
+pub struct Events {
+    buf: [u8; 256],
+    len: usize,
+}
+
+impl Default for Events {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Events {
+    pub const fn new() -> Self {
+        Self { buf: [0; 256], len: 0 }
+    }
+
+    /// The next event, if one has arrived.
+    pub fn next_event(&mut self) -> Option<Event> {
+        if self.len < self.buf.len() {
+            self.len += poll(&mut self.buf[self.len..]);
+        }
+        let &kind = self.buf[..self.len].first()?;
+        let size = if (0x90..=0x92).contains(&kind) { 5 } else { 1 };
+        if self.len < size {
+            return None; // the rest of a pointer record is still on its way
+        }
+        let b = self.buf;
+        let (x, y) = (u16::from_le_bytes([b[1], b[2]]), u16::from_le_bytes([b[3], b[4]]));
+        let event = match kind {
+            0x90 => Event::Down(x, y),
+            0x91 => Event::Move(x, y),
+            0x92 => Event::Up(x, y),
+            k => Event::Key(k),
+        };
+        self.buf.copy_within(size..self.len, 0);
+        self.len -= size;
+        Some(event)
+    }
+}
+
 /// Opens a window of `w` x `h` pixels (16..=1024 x 16..=768) for this
-/// program. Keys typed into it arrive through `read`/`poll`; closing it ends
+/// program. Keys and clicks in it arrive through `poll` / `Events`; closing it ends
 /// the program. Only one per program.
 pub fn window(w: usize, h: usize, title: &str) -> bool {
     syscall4(SYS_WINDOW, w as u64, h as u64, title.as_ptr() as u64, title.len() as u64) == 0

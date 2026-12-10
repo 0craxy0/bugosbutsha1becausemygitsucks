@@ -73,6 +73,9 @@ pub struct Gfx {
     pub title: String,
     /// 0x00RRGGBB, `w * h` of them.
     pub pixels: Vec<u32>,
+    /// Keys and pointer records from the window, for `poll` (separate from
+    /// the terminal's input, which `read` gets).
+    pub events: VecDeque<u8>,
     /// The window manager has opened the window.
     pub opened: bool,
     /// `pixels` changed since the window manager last copied them.
@@ -297,7 +300,8 @@ impl Scheduler {
                 let (w, h) = (a as usize, b as usize);
                 match title {
                     Some(title) if t.gfx.is_none() && (16..=GFX_MAX.0).contains(&w) && (16..=GFX_MAX.1).contains(&h) => {
-                        t.gfx = Some(Gfx { w, h, title, pixels: alloc::vec![0; w * h], opened: false, fresh: true });
+                        let pixels = alloc::vec![0; w * h];
+                        t.gfx = Some(Gfx { w, h, title, pixels, events: VecDeque::new(), opened: false, fresh: true });
                         (0, false)
                     }
                     _ => (u64::MAX, false),
@@ -322,14 +326,17 @@ impl Scheduler {
                 }
             }
             13 => {
-                // poll(buf, len): like read, but returns 0 at once when nothing is queued.
+                // poll(buf, len): the window's events; returns 0 at once when none are queued.
                 if !t.user_range_ok(a, b) {
                     (u64::MAX, false)
                 } else {
-                    let n = (b as usize).min(t.input.len());
-                    let bytes: Vec<u8> = t.input.drain(..n).collect();
+                    let queue = t.gfx.as_mut().map(|g| &mut g.events);
+                    let bytes: Vec<u8> = queue.map_or_else(Vec::new, |q| {
+                        let n = (b as usize).min(q.len());
+                        q.drain(..n).collect()
+                    });
                     t.copy_out(a, b, &bytes);
-                    (n as u64, false)
+                    (bytes.len() as u64, false)
                 }
             }
             _ => (u64::MAX, false),
@@ -516,6 +523,17 @@ pub fn collect(mut sink: impl FnMut(usize, u64, &[u8], bool), reaped: &mut Vec<R
 /// program that never reads must not hoard typed lines.
 pub fn send_input(pid: u64, bytes: &[u8]) {
     feed(pid, bytes, OUT_CAP);
+}
+
+/// Queues input from `pid`'s own window (bounded like typed input).
+pub fn send_event(pid: u64, bytes: &[u8]) {
+    SCHED.with(|s| {
+        if let Some(g) = s.tasks.iter_mut().find(|t| t.pid == pid).and_then(|t| t.gfx.as_mut())
+            && g.events.len() + bytes.len() <= OUT_CAP
+        {
+            g.events.extend(bytes);
+        }
+    });
 }
 
 /// Queues a shell command's whole output (at most a RAM-disk file) as `pid`'s input.

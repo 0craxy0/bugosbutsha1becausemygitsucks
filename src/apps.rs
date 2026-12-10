@@ -91,7 +91,15 @@ impl App {
     pub fn click(&mut self, x: i32, y: i32) -> Action {
         match self {
             App::Notes(n) => n.click(x, y),
+            App::User(u) => u.pointer(POINTER_DOWN, x, y),
             _ => Action::None,
+        }
+    }
+
+    /// Motion with the button held after a click in this window, and the release.
+    pub fn pointer(&mut self, kind: u8, x: i32, y: i32) {
+        if let App::User(u) = self {
+            u.pointer(kind, x, y);
         }
     }
 
@@ -948,9 +956,15 @@ fn measure(row: &[u8]) -> i32 {
 
 // ---------------------------------------------------------------- user windows
 
+/// Pointer events for user windows: this byte, then x and y as u16
+/// little-endian, relative to the window's content (clamped into it).
+pub const POINTER_DOWN: u8 = 0x90;
+pub const POINTER_MOVE: u8 = 0x91;
+pub const POINTER_UP: u8 = 0x92;
+
 /// Shows a user program's frames and sends it the keys typed into it:
 /// ASCII as is ('\n' Enter, 8 Backspace, 27 Escape), arrows as 0x80-0x83
-/// (up, down, left, right).
+/// (up, down, left, right), and pointer events (POINTER_*).
 pub struct UserWindow {
     pub pid: u64,
     w: usize,
@@ -987,7 +1001,16 @@ impl UserWindow {
             Key::Right => 0x83,
             _ => return Action::None,
         };
-        task::send_input(self.pid, &[b]);
+        task::send_event(self.pid, &[b]);
+        Action::None
+    }
+
+    fn pointer(&self, kind: u8, x: i32, y: i32) -> Action {
+        let x = x.clamp(0, self.w as i32 - 1) as u16;
+        let y = y.clamp(0, self.h as i32 - 1) as u16;
+        let [x0, x1] = x.to_le_bytes();
+        let [y0, y1] = y.to_le_bytes();
+        task::send_event(self.pid, &[kind, x0, x1, y0, y1]);
         Action::None
     }
 }

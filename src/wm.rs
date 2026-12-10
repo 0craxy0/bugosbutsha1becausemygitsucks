@@ -9,7 +9,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::apps::{Action, App, UserWindow};
+use crate::apps::{Action, App, UserWindow, POINTER_MOVE, POINTER_UP};
 use crate::arch;
 use crate::desktop::{Desktop, Facts, APPS};
 use crate::font::UI;
@@ -186,6 +186,8 @@ pub struct Wm {
     /// `resizing`, from the cursor to the window's bottom-right corner).
     drag: Option<(usize, i32, i32)>,
     resizing: bool,
+    /// Window whose content was pressed: gets the motion until release.
+    grab: Option<usize>,
     keyboard: Keyboard,
     mouse: Mouse,
     last_second: u64,
@@ -221,6 +223,7 @@ impl Wm {
             hover: None,
             drag: None,
             resizing: false,
+            grab: None,
             keyboard: Keyboard::default(),
             mouse: Mouse::new(wheel),
             last_second: 0,
@@ -406,6 +409,7 @@ impl Wm {
             } else {
                 let win = self.windows.last_mut().expect("just raised");
                 let action = win.app.click(x - rect.x, y - rect.y - TITLE_H);
+                self.grab = Some(id);
                 self.apply(id, action);
             }
         } else if let Some(index) = self.desktop.launcher_hit(x, y) {
@@ -432,6 +436,13 @@ impl Wm {
                 self.on_click();
             } else if !ev.left {
                 self.drag = None;
+                if let Some(id) = self.grab.take() {
+                    self.pointer(id, POINTER_UP);
+                }
+            } else if (ev.dx, ev.dy) != (0, 0)
+                && let Some(id) = self.grab
+            {
+                self.pointer(id, POINTER_MOVE);
             }
             self.left_down = ev.left;
             if ev.wheel != 0 {
@@ -445,6 +456,13 @@ impl Wm {
                 self.move_window(id, self.cursor.0 - gx, self.cursor.1 - gy);
             }
         }
+    }
+
+    /// Sends a pointer event at the cursor to window `id`'s app.
+    fn pointer(&mut self, id: usize, kind: u8) {
+        let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else { return };
+        let (x, y) = (self.cursor.0 - win.rect.x, self.cursor.1 - win.rect.y - TITLE_H);
+        win.app.pointer(kind, x, y);
     }
 
     /// The wheel scrolls the window under the cursor, focused or not.
