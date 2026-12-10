@@ -47,7 +47,8 @@ built-in apps.
   protection), `yes` (floods output; Ctrl+C still works) `wc [FILE...]` and
   `grep TEXT [FILE...]` (both read their input when given no files) and
   `calc EXPR` (integer calculator; reads expressions line by line without one),
-  and `life` (Game of Life in its own window).
+  `life` (Game of Life in its own window) and `eel` (arcade game: arrow keys
+  steer an eel that eats plankton).
 
 **Not verified yet:** this kernel in VirtualBox or on real hardware (the
 previous, firmware-only desktop did boot in VirtualBox).

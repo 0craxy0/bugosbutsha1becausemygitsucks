@@ -29,7 +29,7 @@ fn seed(grid: &mut [[u8; COLS]; ROWS], mut x: u64) {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
-            *c = (x % 4 == 0) as u8;
+            *c = x.is_multiple_of(4) as u8;
         }
     }
 }
