@@ -34,7 +34,7 @@ built-in apps.
     command or program (`ps > ps.txt`, `hello | wc >> log.txt`),
     `date`, `uptime`, `mem`, `ps`, `programs`, `run NAME ARGS` (or just `NAME ARGS`),
     pipes (`hello | wc`, `ps | grep wc`: a shell command may feed the
-    first program), `kill PID`, `open APP`, `ls`, `cat`, `rm`, `notes FILE`, `reboot`,
+    first program), background jobs (`life &`), `kill PID`, `open APP`, `ls`, `cat`, `rm`, `notes FILE`, `reboot`,
     `shutdown`. Ctrl+C stops the running program, Up/Down recall commands,
     PageUp/PageDown or the mouse wheel scroll back, Tab completes names.
   - **Notes**: a text editor for RAM-disk files (click to place the caret,

@@ -79,7 +79,7 @@ Keep the owner's rules above; they are permanent.
   scheduler + ring-3 ELF programs + int 0x80 syscalls 0-13 (2 = old read_key, removed; 11-13 =
   window/present/poll for programs' own windows, App::User in apps.rs; incl. args, read/write
   file, blocking read), pipes `a | b` (SIGPIPE-style 141, Ctrl+D = EOF),
-  `> FILE`/`>> FILE` for builtins and programs, cooked terminal input, RAM disk, WM with frosted windows (drag/resize/focus/close, Alt+Tab, Alt+F4),
+  `> FILE`/`>> FILE` for builtins and programs, cooked terminal input, background jobs (`&`, Terminal::jobs), RAM disk, WM with frosted windows (drag/resize/focus/close, Alt+Tab, Alt+F4),
   launcher clicks + hover, Terminal (history, scrollback, wheel), Notes editor,
   System monitor with CPU %, Ctrl+C, segfault isolation. Programs: hello, ask,
   countdown, primes, crash, yes, wc, grep, calc, life, eel, paint (the last

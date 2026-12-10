@@ -256,6 +256,8 @@ pub struct Terminal {
     /// `PROGRAM > FILE` (or `>>`, true = append): output collected for FILE.
     redirect: Option<(String, bool)>,
     captured: Vec<u8>,
+    /// Programs started with `&`: they run on while the shell takes commands.
+    jobs: Vec<u64>,
     title: String,
     /// Earlier commands, oldest first; `recall` indexes it while browsing.
     history: Vec<String>,
@@ -277,6 +279,7 @@ impl Terminal {
             pending: String::new(),
             redirect: None,
             captured: Vec::new(),
+            jobs: Vec::new(),
             title: String::new(),
             history: Vec::new(),
             recall: None,
@@ -340,6 +343,16 @@ impl Terminal {
     /// A program ended. Only the foreground one (the last of a pipeline) is
     /// reported: earlier stages exiting must not cut into its output.
     fn exited(&mut self, pid: u64, code: i64) {
+        if let Some(i) = self.jobs.iter().position(|&p| p == pid) {
+            self.jobs.remove(i);
+            self.fresh_line();
+            let s = match code {
+                0 => alloc::format!("[pid {pid} done]\n"),
+                _ => alloc::format!("[pid {pid} ended with code {code}]\n"),
+            };
+            self.print(&s);
+            return;
+        }
         if !self.foreground.is_some_and(|(p, _)| p == pid) {
             return;
         }
@@ -399,7 +412,9 @@ impl Terminal {
                 Key::Char(b'c') if ev.ctrl => {
                     self.pending.clear();
                     for p in task::pids_owned_by(self.window) {
-                        task::kill(p, if p == last { "^C\n" } else { "" });
+                        if !self.jobs.contains(&p) {
+                            task::kill(p, if p == last { "^C\n" } else { "" });
+                        }
                     }
                 }
                 // Ctrl+D sends the line so far, or on an empty line ends the input.
@@ -471,6 +486,9 @@ impl Terminal {
     /// Runs a command line: `> FILE` / `>> FILE` redirection, pipes, then
     /// the command itself.
     fn run(&mut self, line: &str) -> Action {
+        if let Some(cmd) = line.strip_suffix('&') {
+            return self.run_background(cmd.trim());
+        }
         let Some((cmd, target)) = line.split_once('>') else {
             if line.contains('|') {
                 let mut out = String::new();
@@ -550,6 +568,23 @@ impl Terminal {
         }
     }
 
+    /// `CMD &`: starts a program or pipeline and returns to the prompt.
+    fn run_background(&mut self, cmd: &str) -> Action {
+        if cmd.contains('>') {
+            self.print("a background job can't write to a file (drop the & or the >)\n");
+            return Action::Redraw;
+        }
+        let action = self.run(cmd);
+        if self.foreground.take().is_some() {
+            let new: Vec<u64> = task::pids_owned_by(self.window).into_iter().filter(|p| !self.jobs.contains(p)).collect();
+            let s = alloc::format!("[pid {}]\n", new.iter().map(|p| alloc::format!("{p}")).collect::<Vec<_>>().join(" "));
+            self.jobs.extend(new);
+            self.set_title();
+            self.print(&s);
+        }
+        action
+    }
+
     /// Runs a shell command with its output returned instead of shown.
     /// `cat FILE` passes the file's bytes through unchanged (no added newline).
     fn capture(&mut self, cmd: &str) -> Vec<u8> {
@@ -587,7 +622,7 @@ impl Terminal {
             "help" => out.push_str(
                 "help\tthis list (Up/Down recall commands, Tab completes, PageUp or wheel scrolls)\nclear\tclear the screen (Ctrl+L)\necho TEXT\tprint TEXT\nCMD > FILE\tsave the output in FILE (>> appends), e.g. ps > ps.txt\n\
                  date\tdate and time\nuptime\ttime since boot\nmem\tmemory use\nps\tprocesses\n\
-                 programs\tprograms you can run\nrun NAME\tstart a program (or just type NAME ARGS)\nA | B\tpipe A's output into program B, e.g. ps | wc (Ctrl+D ends typed input)\n\
+                 programs\tprograms you can run\nrun NAME\tstart a program (or just type NAME ARGS)\nA | B\tpipe A's output into program B, e.g. ps | wc (Ctrl+D ends typed input)\nNAME &\trun a program in the background, e.g. life &\n\
                  kill PID\tstop a process (Ctrl+C stops the one running here)\n\
                  open APP\topen terminal, notes or monitor (also F1-F3)\n\
                  ls\tfiles on the RAM disk\ncat FILE\tprint a file\nrm FILE\tdelete a file\n\
