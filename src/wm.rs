@@ -113,11 +113,18 @@ impl Window {
     fn render(&mut self, glass: &[u32], sw: usize, sh: usize, focused: bool) {
         let (w, h) = (self.rect.w as usize, self.rect.h as usize);
         self.buf.resize(w * h, 0);
+        let on_screen_x = self.rect.x >= 0 && self.rect.x as usize + w <= sw;
         for y in 0..h {
             let gy = (self.rect.y + y as i32).clamp(0, sh as i32 - 1) as usize;
-            for x in 0..w {
-                let gx = (self.rect.x + x as i32).clamp(0, sw as i32 - 1) as usize;
-                self.buf[y * w + x] = glass[gy * sw + gx];
+            let row = &mut self.buf[y * w..(y + 1) * w];
+            if on_screen_x {
+                let g = gy * sw + self.rect.x as usize;
+                row.copy_from_slice(&glass[g..g + w]);
+            } else {
+                for (x, p) in row.iter_mut().enumerate() {
+                    let gx = (self.rect.x + x as i32).clamp(0, sw as i32 - 1) as usize;
+                    *p = glass[gy * sw + gx];
+                }
             }
         }
         let mut c = Canvas::new(&mut self.buf, w, h);
@@ -439,8 +446,19 @@ impl Wm {
             let shifted = RRect::new(Rect { y: r.y + SHADOW_DY, ..r }, RADIUS);
             if let Some(s) = intersect(footprint(r), d) {
                 for y in s.y..s.y + s.h {
+                    // Columns the opaque body will cover anyway: all of the
+                    // window's width on middle rows, all but the corners on
+                    // the first and last RADIUS rows.
+                    let ly = y - r.y;
+                    let (skip0, skip1) = if ly >= RADIUS && ly < r.h - RADIUS {
+                        (r.x, r.x + r.w)
+                    } else if ly >= 0 && ly < r.h {
+                        (r.x + RADIUS, r.x + r.w - RADIUS)
+                    } else {
+                        (0, 0)
+                    };
                     for x in s.x..s.x + s.w {
-                        if contains(r, x, y) && rr.dist(x, y) < -8 {
+                        if x >= skip0 && x < skip1 {
                             continue;
                         }
                         let dist = shifted.dist(x, y);
