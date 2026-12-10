@@ -10,7 +10,7 @@
 //! - `arch`: CPU plumbing (GDT/TSS, IDT, PIC/PIT, port I/O).
 //! - `mem` + `heap`: frames, page tables, kernel heap.
 //! - `task`: processes, scheduler, ELF loader, system calls.
-//! - `ps2` + `keymap`, `rtc`, `serial`: devices.
+//! - `ps2` + `keymap`, `rtc`, `serial`: devices; `acpi`: power off.
 //! - `kernel`: entry, interrupt dispatch, panic screen.
 //! - `wm`, `apps`: window manager, compositor, built-in apps.
 //! - `gfx`, `font`, `desktop`: pure rendering (also built by tools/preview).
@@ -23,6 +23,7 @@
 
 extern crate alloc;
 
+mod acpi;
 mod apps;
 mod arch;
 mod desktop;
@@ -92,6 +93,7 @@ unsafe extern "efiapi" fn efi_main(image: *mut c_void, system_table: *mut System
         Err(status) => return status,
     };
     fw.disable_watchdog();
+    let rsdp = fw.acpi_rsdp();
     let (framebuffer, heap_base, heap_bytes) = match prepare(&fw) {
         Ok(plan) => plan,
         Err(e) => {
@@ -107,7 +109,7 @@ unsafe extern "efiapi" fn efi_main(image: *mut c_void, system_table: *mut System
         }
     };
     match fw.exit_boot_services(image) {
-        Ok(map) => kernel::start(kernel::BootInfo { framebuffer, heap_base, heap_bytes, map }),
+        Ok(map) => kernel::start(kernel::BootInfo { framebuffer, heap_base, heap_bytes, map, rsdp }),
         // Firmware state is unknown now (the console may be gone): just stop.
         Err(_) => halt_forever(),
     }

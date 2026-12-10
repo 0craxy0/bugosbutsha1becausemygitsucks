@@ -29,6 +29,7 @@ const BOOT_SERVICES_SIGNATURE: u64 = 0x5652_4553_544f_4f42;
 const LOADER_DATA: u32 = 2;
 
 #[repr(C)]
+#[derive(PartialEq, Eq)]
 pub struct Guid(u32, u16, u16, [u8; 8]);
 
 const GRAPHICS_OUTPUT_GUID: Guid =
@@ -90,7 +91,19 @@ pub struct SystemTable {
     std_err: *mut TextOutput,
     runtime_services: *mut c_void,
     boot_services: *mut BootServicesTable,
+    number_of_table_entries: usize,
+    configuration_table: *const ConfigurationTable,
 }
+
+/// `EFI_CONFIGURATION_TABLE`: a GUID-tagged pointer (ACPI, SMBIOS, ...).
+#[repr(C)]
+struct ConfigurationTable {
+    guid: Guid,
+    table: *const c_void,
+}
+
+const ACPI_20_GUID: Guid = Guid(0x8868_e871, 0xe4f1, 0x11d3, [0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81]);
+const ACPI_10_GUID: Guid = Guid(0xeb9d_2d30, 0x2d88, 0x11d3, [0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d]);
 
 /// `EFI_MEMORY_DESCRIPTOR` (UEFI spec 7.2). Firmware may use a larger
 /// stride than this struct; always step by `MemoryMap::descriptor_size`.
@@ -186,6 +199,20 @@ impl Firmware {
         }
         // SAFETY: firmware returns a protocol instance matching `guid`.
         unsafe { iface.cast::<T>().as_mut() }
+    }
+
+    /// Physical address of the ACPI RSDP (2.0 preferred), if firmware lists one.
+    /// The kernel validates the tables itself; this only finds them.
+    pub fn acpi_rsdp(&self) -> Option<u64> {
+        if self.st.configuration_table.is_null() {
+            return None;
+        }
+        // SAFETY: firmware's table of `number_of_table_entries` entries (capped for sanity).
+        let tables = unsafe {
+            core::slice::from_raw_parts(self.st.configuration_table, self.st.number_of_table_entries.min(256))
+        };
+        let find = |guid: &Guid| tables.iter().find(|t| t.guid == *guid && !t.table.is_null()).map(|t| t.table as u64);
+        find(&ACPI_20_GUID).or_else(|| find(&ACPI_10_GUID))
     }
 
     pub fn graphics(&self) -> Option<&'static mut GraphicsOutput> {

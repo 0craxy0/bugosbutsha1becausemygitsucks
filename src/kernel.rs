@@ -19,6 +19,8 @@ pub struct BootInfo {
     pub heap_base: u64,
     pub heap_bytes: usize,
     pub map: MemoryMap,
+    /// ACPI root pointer from the UEFI configuration table, if any.
+    pub rsdp: Option<u64>,
 }
 
 const KERNEL_STACK: usize = 256 * 1024;
@@ -34,6 +36,11 @@ pub fn start(info: BootInfo) -> ! {
     set_panic_screen(&fb);
     if let Err(e) = mem::init(&info.map, fb.base + fb.size as u64) {
         panic!("{e}");
+    }
+    match info.rsdp.map(crate::acpi::init) {
+        Some(Ok(())) => kprintln!("acpi: S5 power-off ready"),
+        Some(Err(e)) => kprintln!("acpi: {e}; shutdown will use emulator ports"),
+        None => kprintln!("acpi: no RSDP from firmware"),
     }
     let (used, total) = mem::frame_usage();
     kprintln!("memory: {} MiB in frames ({} used), heap {} MiB", total / 256, used, info.heap_bytes >> 20);

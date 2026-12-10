@@ -130,6 +130,12 @@ pub fn frame_usage() -> (u64, u64) {
 // ---------------------------------------------------------------- kernel tables
 
 static KERNEL_PML4: Global<u64> = Global::new(0);
+/// End of the kernel's identity map: physical addresses below it are readable.
+static MAPPED_TOP: Global<u64> = Global::new(0);
+
+pub fn mapped_top() -> u64 {
+    MAPPED_TOP.with(|t| *t)
+}
 
 pub fn kernel_pml4() -> u64 {
     KERNEL_PML4.with(|p| *p)
@@ -185,6 +191,7 @@ pub fn init(map: &MemoryMap, framebuffer_end: u64) -> Result<(), &'static str> {
         table(pdpt)[gib as usize] = pd | P | W;
     }
     KERNEL_PML4.with(|p| *p = pml4);
+    MAPPED_TOP.with(|t| *t = top);
     // SAFETY: the new tables identity-map all RAM and the framebuffer, which
     // covers the running kernel, its stack, heap and every firmware table we kept.
     unsafe { arch::write_cr3(pml4) };

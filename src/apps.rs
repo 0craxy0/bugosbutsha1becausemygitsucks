@@ -449,7 +449,7 @@ impl Terminal {
             },
             "exit" => action = Action::Close,
             "reboot" => arch::reboot(),
-            "shutdown" => arch::power_off(),
+            "shutdown" => crate::acpi::power_off(),
             "run" => self.start(arg, &mut out),
             name => self.start(name, &mut out),
         }
