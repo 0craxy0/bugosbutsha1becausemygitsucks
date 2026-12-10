@@ -30,8 +30,11 @@ pub struct Facts {
     pub memory_mib: u64,
 }
 
-/// Launcher entries, in order; F1.. open them too.
-pub const APPS: [&str; 3] = ["Terminal", "Notes", "System monitor"];
+/// Launcher entries, in order; F1.. open them too. The first three are
+/// built-in apps; the rest start the user program of that name (lowercase).
+pub const APPS: [&str; 6] = ["Terminal", "Notes", "System monitor", "Paint", "Eel", "Life"];
+/// How many `APPS` are built in (the rest are programs).
+pub const BUILT_IN: usize = 3;
 
 /// Wall-clock reading from the RTC.
 #[derive(Clone, Copy, PartialEq)]
@@ -64,7 +67,8 @@ const STATUS_MARGIN: i32 = 32;
 const STATUS_SHADOW: (i32, i32, u32) = (28, 10, 150); // spread, dy, strength
 const STATUS_TITLE_GAP: i32 = 8;
 const STATUS_LEADING: i32 = 24;
-const STATUS_MAX_LINES: i32 = 5;
+/// Launcher entries plus the facts line.
+const STATUS_MAX_LINES: i32 = APPS.len() as i32 + 1;
 
 /// Height of the status lens holding `lines` body lines.
 const fn status_height(lines: i32) -> i32 {

@@ -99,7 +99,7 @@ fn load(px: &mut [u32], ppm: &mut [u8]) -> bool {
 fn main() {
     // SAFETY: single-threaded; these are the only references.
     let (px, ppm) = unsafe { (&mut *core::ptr::addr_of_mut!(SCREEN), &mut *core::ptr::addr_of_mut!(PPM)) };
-    if !baros::window(W, H, "Paint: 1-3 brush, C clears, S saves, L loads paint.ppm") {
+    if !baros::window(W, H, "Paint: 1-3 size, C clear, S save, L load") {
         println!("paint: no window (too many open?)");
         baros::exit(1);
     }

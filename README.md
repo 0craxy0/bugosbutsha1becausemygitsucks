@@ -57,7 +57,8 @@ previous, firmware-only desktop did boot in VirtualBox).
 **Not implemented:** disk drivers, networking, USB input (PS/2 only),
 SMP, sound, files that survive a reboot.
 
-Keys: **F1** Terminal, **F2** Notes, **F3** System monitor, **Alt+Tab** cycles
+Keys: **F1** Terminal, **F2** Notes, **F3** System monitor, **F4** Paint,
+**F5** Eel, **F6** Life, **Alt+Tab** cycles
 windows, **Alt+F4** closes the focused window. Click the launcher entries, drag windows by their title
 bar, resize them from the bottom-right corner, click **x** to close.
 

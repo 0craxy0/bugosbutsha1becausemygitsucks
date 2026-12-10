@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 
 use crate::apps::{Action, App, UserWindow, POINTER_MOVE, POINTER_UP};
 use crate::arch;
-use crate::desktop::{Desktop, Facts, APPS};
+use crate::desktop::{Desktop, Facts, APPS, BUILT_IN};
 use crate::font::UI;
 use crate::gfx::{self, rgb, Canvas, RRect, Rect, BLACK, WHITE};
 use crate::keymap::{Key, KeyEvent, Keyboard, Mouse};
@@ -249,8 +249,19 @@ impl Wm {
         self.windows.last().map(|w| w.id)
     }
 
-    /// Opens launcher entry `index` (see `desktop::APPS`) in a new window.
+    /// Opens launcher entry `index` (see `desktop::APPS`): a built-in app in
+    /// a new window, or a program (which opens its own; its text output has
+    /// no terminal and is dropped).
     fn open(&mut self, index: usize) {
+        if index >= BUILT_IN {
+            let name = APPS[index].to_ascii_lowercase();
+            if let Some(p) = crate::programs::find(&name)
+                && let Err(e) = task::spawn(p.name, p.elf, usize::MAX, "")
+            {
+                crate::kprintln!("launcher: cannot start {}: {e}", p.name);
+            }
+            return;
+        }
         let id = self.next_id;
         self.open_app(App::new(index, id));
     }
@@ -370,7 +381,7 @@ impl Wm {
 
     fn on_key(&mut self, ev: KeyEvent) {
         match ev.key {
-            Key::F(n @ 1..=3) if !ev.alt => self.open(n as usize - 1),
+            Key::F(n @ 1..=6) if !ev.alt => self.open(n as usize - 1),
             Key::F(4) if ev.alt => {
                 if let Some(id) = self.focused_id() {
                     self.close(id);

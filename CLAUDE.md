@@ -82,7 +82,8 @@ Keep the owner's rules above; they are permanent.
   `> FILE`/`>> FILE` for builtins and programs, cooked terminal input, RAM disk, WM with frosted windows (drag/resize/focus/close, Alt+Tab, Alt+F4),
   launcher clicks + hover, Terminal (history, scrollback, wheel), Notes editor,
   System monitor with CPU %, Ctrl+C, segfault isolation. Programs: hello, ask,
-  countdown, primes, crash, yes, wc, grep, calc, life, eel, paint. Window input
+  countdown, primes, crash, yes, wc, grep, calc, life, eel, paint (the last
+  three are also launcher entries F4-F6, spawned with owner usize::MAX). Window input
   (keys, 5-byte pointer records) has its own queue (`Gfx::events`, read by poll);
   `read` stays the terminal's. `cargo clippy --release` clean;
   `cd tools/preview && cargo test`: 14 pass.
