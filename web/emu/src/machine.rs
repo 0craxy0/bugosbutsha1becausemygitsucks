@@ -202,11 +202,13 @@ pub struct M {
     pub ram_size: u64,
     pub fb_base: u64,
     pub fb_dirty: bool,
+    pub(crate) icache: Vec<crate::cpu::fast::Inst>,
+    pub(crate) code_page: Vec<u8>,
     tlb_tag: Vec<u64>,
     tlb_pa: Vec<u64>,
     /// Fetch cache: virtual page of RIP and its physical page (+1, 0 = empty).
-    fetch_vpage: u64,
-    fetch_ppage: u64,
+    pub(crate) fetch_vpage: u64,
+    pub(crate) fetch_ppage: u64,
 
     // ------------------------------------------------ devices
     pub pic: [Pic; 2],
@@ -272,6 +274,8 @@ impl M {
             ram_size,
             fb_base: ram_size,
             fb_dirty: true,
+            icache: vec![crate::cpu::fast::Inst::EMPTY; crate::cpu::fast::CACHE_SIZE],
+            code_page: vec![0; ((ram_size + fb_bytes) / PAGE) as usize],
             tlb_tag: vec![u64::MAX; TLB_SIZE],
             tlb_pa: vec![0; TLB_SIZE],
             fetch_vpage: u64::MAX,
@@ -330,6 +334,11 @@ impl M {
         }
         let pa = pa as usize;
         if pa + N <= self.ram.len() {
+            let page = pa >> 12;
+            // SAFETY: code_page covers every page of `ram`.
+            if unsafe { *self.code_page.get_unchecked(page) } != 0 {
+                self.drop_code_page(page);
+            }
             // SAFETY: bounds checked just above.
             unsafe {
                 let p = self.ram.as_mut_ptr().add(pa);
@@ -344,6 +353,34 @@ impl M {
     }
 
     // ================================================================ paging
+
+    /// Drops cached instructions decoded from `[pa, pa + len)`.
+    pub fn invalidate_code(&mut self, pa: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let first = (pa >> 12) as usize;
+        let last = (((pa + len - 1) >> 12) as usize).min(self.code_page.len() - 1);
+        for page in first..=last {
+            if self.code_page[page] != 0 {
+                self.drop_code_page(page);
+            }
+        }
+    }
+
+    /// A page that held decoded instructions was written: forget them.
+    #[cold]
+    fn drop_code_page(&mut self, page: usize) {
+        self.code_page[page] = 0;
+        let base = (page as u64) << 12;
+        let size = crate::cpu::fast::CACHE_SIZE;
+        let first = base as usize & (size - 1);
+        for slot in first..first + 4096 {
+            if self.icache[slot].tag >> 12 == page as u64 {
+                self.icache[slot].tag = u64::MAX;
+            }
+        }
+    }
 
     pub fn flush_tlb(&mut self) {
         self.tlb_tag.fill(u64::MAX);
@@ -464,6 +501,7 @@ impl M {
         Ok(())
     }
 
+    #[inline(always)]
     pub fn read_sz(&mut self, va: u64, sz: u8) -> R<u64> {
         match sz {
             1 => self.read::<1>(va),
@@ -473,6 +511,7 @@ impl M {
         }
     }
 
+    #[inline(always)]
     pub fn write_sz(&mut self, va: u64, sz: u8, v: u64) -> R<()> {
         match sz {
             1 => self.write::<1>(va, v),
@@ -530,6 +569,11 @@ impl M {
             return Ok(self.ib[p]);
         }
         self.fetch8_slow()
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn peek_ib(&self) -> u8 {
+        if (self.ib_pos as usize) < self.ib_len as usize { self.ib[self.ib_pos as usize] } else { 0 }
     }
 
     /// Steps back over the last fetched byte (to re-decode it).
@@ -852,6 +896,7 @@ impl M {
 
     fn put_bytes(&mut self, pa: u64, bytes: &[u8]) {
         self.ram[pa as usize..pa as usize + bytes.len()].copy_from_slice(bytes);
+        self.invalidate_code(pa, bytes.len() as u64);
     }
 
     fn put64(&mut self, pa: u64, v: u64) {
@@ -1084,6 +1129,7 @@ impl M {
                     self.map_key += 1;
                     let at = self.alloc_top;
                     self.ram[at as usize..(at + pages * PAGE) as usize].fill(0);
+                    self.invalidate_code(at, pages * PAGE);
                     self.put64(a4, at);
                     SUCCESS
                 }

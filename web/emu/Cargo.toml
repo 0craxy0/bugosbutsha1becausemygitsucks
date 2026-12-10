@@ -7,6 +7,9 @@ description = "x86-64 PC emulator that boots BarOS's real baros.efi (native or W
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+stats = []
+
 [profile.release]
 opt-level = 3
 lto = true

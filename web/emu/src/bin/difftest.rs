@@ -246,7 +246,7 @@ mod imp {
                 m.set_rflags(st[16]);
                 m.rip = code_va;
                 m.flush_tlb();
-                if m.step().is_err() {
+                if m.step_cached().is_err() {
                     skipped += 1;
                     continue;
                 }

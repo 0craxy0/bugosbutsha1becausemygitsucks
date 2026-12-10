@@ -4,6 +4,8 @@
 
 use crate::machine::{Ex, GP, M, Power, R, TRAP_BASE, UD};
 
+pub(crate) mod fast;
+
 const LOP_NONE: u8 = 0;
 const LOP_ADD: u8 = 1;
 const LOP_ADC: u8 = 2;
@@ -12,6 +14,8 @@ const LOP_SBB: u8 = 4;
 const LOP_LOGIC: u8 = 5;
 const LOP_INC: u8 = 6;
 const LOP_DEC: u8 = 7;
+/// Shifts: CF in `lcf`, OF in bit 0 of `lsrc`, AF clear.
+const LOP_SHIFT: u8 = 8;
 
 const CF: u64 = 1;
 const PF: u64 = 4;
@@ -24,32 +28,32 @@ const DF: u64 = 0x400;
 const OF: u64 = 0x800;
 const ARITH: u64 = CF | PF | AF | ZF | SF | OF;
 
-const RSP: usize = 4;
+pub(crate) const RSP: usize = 4;
 
 #[inline(always)]
-fn mask(sz: u8) -> u64 {
+pub(crate) fn mask(sz: u8) -> u64 {
     if sz == 8 { u64::MAX } else { (1u64 << (sz * 8)) - 1 }
 }
 
 #[inline(always)]
-fn sbit(sz: u8) -> u64 {
+pub(crate) fn sbit(sz: u8) -> u64 {
     1u64 << (sz * 8 - 1)
 }
 
 #[inline(always)]
-fn sext(v: u64, sz: u8) -> i64 {
+pub(crate) fn sext(v: u64, sz: u8) -> i64 {
     let s = 64 - sz as u32 * 8;
     ((v << s) as i64) >> s
 }
 
 #[derive(Clone, Copy)]
-enum Loc {
+pub(crate) enum Loc {
     Reg(usize),
     Mem(u64),
 }
 
 #[derive(Clone, Copy)]
-struct D {
+pub(crate) struct D {
     rex: u8,
     osz: u8,
     rep: u8,
@@ -99,6 +103,7 @@ impl M {
             LOP_SUB | LOP_SBB => (self.ldst ^ self.lsrc) & (self.ldst ^ self.lres) & sb != 0,
             LOP_INC => self.lres == sb,
             LOP_DEC => self.ldst == sb,
+            LOP_SHIFT => self.lsrc & 1 != 0,
             _ => false,
         }
     }
@@ -120,7 +125,7 @@ impl M {
     fn get_af(&self) -> bool {
         match self.lop {
             LOP_NONE => self.fl & AF != 0,
-            LOP_LOGIC => false,
+            LOP_LOGIC | LOP_SHIFT => false,
             _ => (self.ldst ^ self.lsrc ^ self.lres) & 0x10 != 0,
         }
     }
@@ -380,6 +385,7 @@ impl M {
         }
     }
 
+    #[inline(always)]
     fn shift(&mut self, op: u8, dst: u64, count: u64, sz: u8) -> u64 {
         let bits = sz as u32 * 8;
         let m = mask(sz);
@@ -430,23 +436,27 @@ impl M {
                 r
             }
             4 | 6 => {
-                let r = ((dst as u128) << cnt) as u64 & m;
+                // cnt < 64 here (masked above)
+                let r = (dst << cnt) & m;
                 let cf = if cnt <= bits { (dst >> (bits - cnt)) & 1 != 0 } else { false };
                 let of = (r & sbit(sz) != 0) ^ cf;
-                self.set_flags_szp(r, sz, cf, of);
+                self.lcf = cf;
+                self.set_lazy(LOP_SHIFT, sz, dst, of as u64, r);
                 r
             }
             5 => {
-                let r = if cnt >= 64 { 0 } else { dst >> cnt };
+                let r = dst >> cnt;
                 let cf = (dst >> (cnt - 1)) & 1 != 0;
-                self.set_flags_szp(r, sz, cf, dst & sbit(sz) != 0);
+                self.lcf = cf;
+                self.set_lazy(LOP_SHIFT, sz, dst, (dst & sbit(sz) != 0) as u64, r);
                 r
             }
             _ => {
                 let s = sext(dst, sz);
-                let r = (s >> cnt.min(63)) as u64 & m;
-                let cf = (s >> (cnt - 1).min(63)) & 1 != 0;
-                self.set_flags_szp(r, sz, cf, false);
+                let r = (s >> cnt) as u64 & m;
+                let cf = (s >> (cnt - 1)) & 1 != 0;
+                self.lcf = cf;
+                self.set_lazy(LOP_SHIFT, sz, dst, 0, r);
                 r
             }
         }
@@ -523,7 +533,7 @@ impl M {
         self.timer(now_ms);
         let mut n = 0;
         while n < budget && self.power == Power::On {
-            if self.fl & IF != 0 && !self.shadow && self.irq_ready()
+            if self.pic[0].irr != 0 && self.fl & IF != 0 && !self.shadow && self.irq_ready()
                 && let Some(v) = self.irq_ack() {
                     self.halted = false;
                     let rip = self.rip;
@@ -535,27 +545,34 @@ impl M {
                 break;
             }
             self.shadow = false;
-            if self.rip >> 12 == TRAP_BASE >> 12 {
-                self.uefi_call();
+            // Inner loop: only leaves for things the outer loop handles.
+            while n < budget {
+                let start = self.rip;
                 n += 1;
-                continue;
-            }
-            let start = self.rip;
-            if let Err(ex) = self.step() {
-                if self.unknown_op {
-                    self.unknown_op = false;
-                    let bytes: Vec<String> =
-                        (0..8).map(|k| format!("{:02x}", self.peek(start + k).unwrap_or(0))).collect();
-                    let msg = format!("[emu] #UD at {:#x}: {}\r\n", start, bytes.join(" "));
-                    self.log(&msg);
+                if let Err(ex) = self.step_cached() {
+                    self.fault(ex, start);
+                    break;
                 }
-                self.rip = start;
-                self.exception(ex, start);
+                if self.halted || self.shadow || self.power != Power::On
+                    || (self.pic[0].irr != 0 && self.fl & IF != 0) {
+                    break;
+                }
             }
-            n += 1;
         }
         self.insns += n as u64;
         n
+    }
+
+    #[cold]
+    fn fault(&mut self, ex: Ex, start: u64) {
+        if self.unknown_op {
+            self.unknown_op = false;
+            let bytes: Vec<String> = (0..8).map(|k| format!("{:02x}", self.peek(start + k).unwrap_or(0))).collect();
+            let msg = format!("[emu] #UD at {:#x}: {}\r\n", start, bytes.join(" "));
+            self.log(&msg);
+        }
+        self.rip = start;
+        self.exception(ex, start);
     }
 
     fn peek(&mut self, va: u64) -> Option<u8> {
@@ -659,6 +676,7 @@ impl M {
             if dst_pa >= self.fb_base {
                 self.fb_dirty = true;
             }
+            self.invalidate_code(dst_pa, bytes);
             let (dp, b) = (dst_pa as usize, bytes as usize);
             match src_pa {
                 Some(sp) => self.ram.copy_within(sp as usize..sp as usize + b, dp),
@@ -708,6 +726,12 @@ impl M {
         }
         if d.rex & 8 != 0 {
             d.osz = 8;
+        }
+        #[cfg(feature = "stats")]
+        {
+            let key = if op == 0x0f { 0x100 | self.peek_ib() as usize } else { op as usize };
+            // SAFETY: single-threaded test builds only.
+            unsafe { STATS[key] += 1 };
         }
         let osz = d.osz;
         let rex = d.rex;
@@ -1502,6 +1526,9 @@ impl M {
         Ok(())
     }
 }
+
+#[cfg(feature = "stats")]
+pub static mut STATS: [u64; 512] = [0; 512];
 
 impl M {
     /// Test hook: condition codes from the lazy fast path vs. the

@@ -55,6 +55,17 @@ fn main() {
         wall.elapsed().as_secs_f64(),
         m.insns as f64 / wall.elapsed().as_secs_f64() / 1e6
     );
+    #[cfg(feature = "stats")]
+    {
+        // SAFETY: single threaded.
+        let st = unsafe { baremu::cpu::STATS };
+        let total: u64 = st.iter().sum();
+        let mut v: Vec<(usize, u64)> = st.iter().copied().enumerate().filter(|e| e.1 > 0).collect();
+        v.sort_by_key(|e| std::cmp::Reverse(e.1));
+        for (op, n) in v.iter().take(45) {
+            println!("op {:>5} {:5.2}%", if *op >= 0x100 { format!("0f{:02x}", op & 0xff) } else { format!("{op:02x}") }, *n as f64 * 100.0 / total as f64);
+        }
+    }
     if std::env::var("EMU_DEBUG").is_ok() {
         let mut hist = std::collections::HashMap::new();
         for _ in 0..2000 {
