@@ -36,7 +36,8 @@ built-in apps.
     first program), `kill PID`, `open APP`, `ls`, `cat`, `rm`, `notes FILE`, `reboot`,
     `shutdown`. Ctrl+C stops the running program, Up/Down recall commands,
     PageUp/PageDown or the mouse wheel scroll back, Tab completes names.
-  - **Notes**: a text editor for RAM-disk files (arrows, Home/End, Delete;
+  - **Notes**: a text editor for RAM-disk files (click to place the caret,
+    wheel scrolls; arrows, Home/End, Delete;
     Ctrl+S saves). F2 opens `notes.txt`.
   - **System monitor**: uptime, memory, CPU use per process.
 - **RAM disk**: a flat directory of files in memory (lost at power-off).

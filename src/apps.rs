@@ -76,12 +76,17 @@ impl App {
                 t.scroll = (t.scroll as i32 - clicks * 3).max(0) as usize;
                 Action::Redraw
             }
-            _ => Action::None,
+            App::Notes(n) => n.wheel(clicks),
+            App::Monitor(_) => Action::None,
         }
     }
 
-    pub fn click(&mut self, _x: i32, _y: i32) -> Action {
-        Action::None
+    /// Click in the content area (coordinates relative to its top-left).
+    pub fn click(&mut self, x: i32, y: i32) -> Action {
+        match self {
+            App::Notes(n) => n.click(x, y),
+            _ => Action::None,
+        }
     }
 
     /// Program output; a `notice` (why it ended) skips pipes and redirection.
@@ -125,19 +130,33 @@ fn glyph_w(c: u8) -> i32 {
     UI.glyph(c).map_or(0, |(_, w)| w as i32)
 }
 
-/// Splits `line` into visual rows no wider than `max` px; returns byte ranges.
+/// Splits `line` into visual rows no wider than `max` px; returns byte ranges
+/// (contiguous: a row ends after a space). Breaks inside a word only when the
+/// word alone is wider than a row.
 fn wrap(line: &[u8], max: i32) -> Vec<(usize, usize)> {
+    let advance = |x: i32, c: u8| x + if c == b'\t' { TAB - x % TAB } else { glyph_w(c) };
     let mut rows = Vec::new();
     let (mut start, mut x) = (0, 0);
+    // Where the row may break: just after the latest space in it.
+    let mut brk = 0;
     for (i, &c) in line.iter().enumerate() {
-        let w = if c == b'\t' { TAB - x % TAB } else { glyph_w(c) };
-        if x + w > max && i > start {
-            rows.push((start, i));
-            (start, x) = (i, 0);
-            let w = if c == b'\t' { TAB } else { w };
-            x += w;
+        let next = advance(x, c);
+        if next > max && i > start {
+            let cut = if brk > start { brk } else { i };
+            rows.push((start, cut));
+            start = cut;
+            x = advance(measure(&line[start..i]), c);
+            if x > max && i > start {
+                // The carried word plus this glyph still don't fit.
+                rows.push((start, i));
+                start = i;
+                x = advance(0, c);
+            }
         } else {
-            x += w;
+            x = next;
+        }
+        if c == b' ' || c == b'\t' {
+            brk = i + 1;
         }
     }
     rows.push((start, line.len()));
@@ -760,6 +779,10 @@ pub struct Notes {
     caret: usize,
     /// First visual row shown (scrolls to keep the caret visible).
     top: usize,
+    /// Keep the caret in view; false after the wheel scrolled away from it.
+    follow: bool,
+    /// Visual rows (byte ranges of `text`) from the last draw, for clicks.
+    rows: Vec<(usize, usize)>,
     file: String,
     edited: bool,
     title: String,
@@ -768,7 +791,16 @@ pub struct Notes {
 impl Notes {
     pub fn open(file: &str) -> Self {
         let text = fs::read(file).unwrap_or_default();
-        let mut n = Self { caret: text.len(), text, top: 0, file: String::from(file), edited: false, title: String::new() };
+        let mut n = Self {
+            caret: text.len(),
+            text,
+            top: 0,
+            follow: true,
+            rows: Vec::new(),
+            file: String::from(file),
+            edited: false,
+            title: String::new(),
+        };
         n.set_title();
         n
     }
@@ -785,7 +817,30 @@ impl Notes {
         self.text[at..].iter().position(|&b| b == b'\n').map_or(self.text.len(), |i| at + i)
     }
 
+    /// Click at (`x`, `y`) in the content area: moves the caret there.
+    fn click(&mut self, x: i32, y: i32) -> Action {
+        let Some(last) = self.rows.len().checked_sub(1) else { return Action::None };
+        let row = (self.top + ((y - PAD).max(0) / LEADING) as usize).min(last);
+        let (s, e) = self.rows[row];
+        let tx = x - PAD;
+        let mut k = s;
+        while k < e && tx >= (measure(&self.text[s..k]) + measure(&self.text[s..k + 1])) / 2 {
+            k += 1;
+        }
+        self.caret = k;
+        self.follow = true;
+        Action::Redraw
+    }
+
+    fn wheel(&mut self, clicks: i32) -> Action {
+        let last = self.rows.len().saturating_sub(1);
+        self.top = (self.top as i32 + clicks * 3).clamp(0, last as i32) as usize;
+        self.follow = false;
+        Action::Redraw
+    }
+
     fn key(&mut self, ev: KeyEvent) -> Action {
+        self.follow = true;
         let before = (self.text.len(), self.caret);
         let mut changed = false;
         match ev.key {
@@ -863,11 +918,11 @@ impl Notes {
         }
         let caret_row = rows.iter().rposition(|&(s, _)| s <= self.caret).unwrap_or(0);
         let fit = rows_fit(area);
-        if caret_row < self.top {
-            self.top = caret_row;
-        } else if caret_row >= self.top + fit {
-            self.top = caret_row + 1 - fit;
+        if self.follow {
+            // Scroll just enough to show the caret's row.
+            self.top = self.top.min(caret_row).max((caret_row + 1).saturating_sub(fit));
         }
+        self.top = self.top.min(rows.len().saturating_sub(1));
         for (i, &(s, e)) in rows.iter().enumerate().skip(self.top).take(fit) {
             let y = area.y + PAD + (i - self.top) as i32 * LEADING;
             draw_row(c, area.x + PAD, y, &self.text[s..e], 225);
@@ -876,6 +931,7 @@ impl Notes {
                 caret(c, (x, y));
             }
         }
+        self.rows = rows;
     }
 }
 
