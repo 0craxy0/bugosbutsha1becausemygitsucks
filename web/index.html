@@ -124,9 +124,93 @@ const CH = {};
 CH[' '] = ['Space',false]; CH['\n'] = ['Enter',false];
 Object.assign(CH, {'‘':['Quote',false],'’':['Quote',false],'“':['Quote',true],'”':['Quote',true]});
 
-let E = null, wasmBytes = null, efiBytes = null, W = 1024, H = 768, img = null;
-let running = false, lastState = -1, curX = 0, curY = 0, synced = false, btns = 0;
-let busy = 0, resets = [], mipsT = performance.now(), mipsN = 0, booted = false, bootStart = 0, logLen = 0;
+// The emulator runs in a Web Worker so it can use a whole core instead of a
+// slice of each animation frame; the page only draws and forwards input.
+// The same code runs on the main thread if workers are unavailable.
+function emuThread(self, sliceMs) {
+  let E = null, running = false, busy = 0, statT = 0, statN = 0, logLen = 0, wantSync = false, timer = 0, frameFree = true;
+  const wake = new MessageChannel();
+  wake.port1.onmessage = loop;
+  const kick = () => wake.port2.postMessage(0);
+  function post() {
+    const now = performance.now();
+    if (E.emu_screen_update()) self.pendingFrame = true;
+    if (self.pendingFrame && frameFree) {
+      const W = self.W, H = self.H;
+      const px = new Uint8ClampedArray(E.memory.buffer, E.emu_screen(), W * H * 4).slice();
+      self.pendingFrame = false; frameFree = false;
+      self.postMessage({ t: 'frame', px }, [px.buffer]);
+    }
+    const n = E.emu_serial_len();
+    if (n !== logLen) {
+      const text = new TextDecoder().decode(new Uint8Array(E.memory.buffer, E.emu_serial() + logLen, n - logLen));
+      logLen = n;
+      self.postMessage({ t: 'log', text });
+    }
+    if (wantSync && E.emu_mouse_ready()) {
+      E.emu_mouse(-4096, -4096, 0, 0); // pin the guest cursor to the top-left corner
+      wantSync = false;
+      self.postMessage({ t: 'synced' });
+    }
+    if (now - statT > 1000) {
+      const k = E.emu_instructions();
+      self.postMessage({ t: 'stats', n: k, dn: k - statN, busy, span: now - statT });
+      statT = now; statN = k; busy = 0;
+    }
+  }
+  function loop() {
+    timer = 0;
+    if (!running) return;
+    const t0 = performance.now();
+    let st = 0;
+    for (;;) {
+      st = E.emu_run(40000, performance.now());
+      if (st >= 2) break;
+      if (st === 1) break; // halted until the next tick
+      if (performance.now() - t0 > sliceMs) break;
+    }
+    busy += performance.now() - t0;
+    post();
+    if (st >= 2) { running = false; self.postMessage({ t: 'power', st }); return; }
+    if (st === 1) {
+      const wait = Math.max(0, E.emu_ms_to_tick(performance.now()) - 0.5);
+      timer = setTimeout(loop, wait);
+    } else kick();
+  }
+  self.onmessage = async ({ data: m }) => {
+    switch (m.t) {
+      case 'start': {
+        const instance = await WebAssembly.instantiate(m.module, {});
+        E = instance.exports;
+        self.W = m.w; self.H = m.h;
+        E.emu_new(256, m.w, m.h);
+        if (m.efi) {
+          const p = E.emu_image_buffer(m.efi.length);
+          new Uint8Array(E.memory.buffer, p, m.efi.length).set(m.efi);
+        } else E.emu_use_embedded();
+        E.emu_set_clock(...m.clock);
+        const ok = E.emu_boot() === 0;
+        statT = performance.now(); statN = 0;
+        post();
+        if (!ok) { self.postMessage({ t: 'power', st: 5 }); return; }
+        running = true; kick();
+        break;
+      }
+      case 'key': if (E) { for (const b of m.b) E.emu_key(b); wakeNow(); } break;
+      case 'mouse': if (E) { E.emu_mouse(m.dx, m.dy, m.wh, m.b); wakeNow(); } break;
+      case 'clock': if (E) E.emu_set_clock(...m.clock); break;
+      case 'sync': wantSync = true; break;
+      case 'frameDone': frameFree = true; break;
+      case 'stop': running = false; break;
+    }
+  };
+  // Input raises an interrupt: run now rather than at the next timer tick.
+  function wakeNow() { if (running && timer) { clearTimeout(timer); timer = 0; kick(); } }
+}
+
+let worker = null, wasmModule = null, efiBytes = null, hasEmbedded = null, W = 1024, H = 768, img = null;
+let running = false, curX = 0, curY = 0, synced = false, btns = 0;
+let resets = [], booted = false, bootStart = 0, useWorker = true;
 const sticky = { ctrl: false, alt: false };
 
 async function fetchBytes(url) {
@@ -144,117 +228,118 @@ function ov(title, text, buttons, bar) {
   $('bar').hidden = !bar;
 }
 
+function clockNow() {
+  const d = new Date();
+  return [d.getFullYear(), d.getMonth() + 1, d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds()];
+}
+
+// A worker, or the same code on this thread behind the same interface.
+function makeThread() {
+  if (useWorker) {
+    try {
+      const src = '(' + emuThread.toString() + ')(self, 25);';
+      const w = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+      w.kind = 'worker';
+      return w;
+    } catch (e) { useWorker = false; }
+  }
+  const inner = { postMessage: m => queueMicrotask(() => fake.onmessage && fake.onmessage({ data: m })) };
+  const fake = { kind: 'main thread', onmessage: null, postMessage: m => inner.onmessage({ data: m }), terminate: () => inner.onmessage({ data: { t: 'stop' } }) };
+  emuThread(inner, 12);
+  return fake;
+}
+
+function send(m) { if (worker && running) worker.postMessage(m); }
+
 async function powerOn() {
   try {
+    if (worker) { worker.terminate(); worker = null; }
     ov('Loading', 'Fetching the emulator and the BarOS kernel image…', false, true);
     $('barFill').style.width = '5%';
-    if (!wasmBytes) wasmBytes = await fetchBytes('baremu.wasm');
-    const { instance } = await WebAssembly.instantiate(wasmBytes, {});
-    E = instance.exports;
-    [W, H] = $('res').value.split('x').map(Number);
-    cv.width = W; cv.height = H;
-    E.emu_new(256, W, H);
-    if (E.emu_embedded_len() > 0) {
-      E.emu_use_embedded(); // baros.efi built into the module
-    } else {
-      if (!efiBytes) efiBytes = await fetchBytes('baros.efi');
-      const p = E.emu_image_buffer(efiBytes.length);
-      new Uint8Array(E.memory.buffer, p, efiBytes.length).set(efiBytes);
+    if (!wasmModule) wasmModule = await WebAssembly.compile(await fetchBytes('baremu.wasm'));
+    if (hasEmbedded === null) {
+      const instance = await WebAssembly.instantiate(wasmModule, {});
+      hasEmbedded = instance.exports.emu_embedded_len() > 0;
     }
-    setClock();
-    if (E.emu_boot() !== 0) { readLog(); throw new Error('the image did not load (see the serial console)'); }
-    synced = false; booted = false; bootStart = performance.now(); logLen = 0; $('log').textContent = '';
+    if (!hasEmbedded && !efiBytes) efiBytes = await fetchBytes('baros.efi');
+    [W, H] = $('res').value.split('x').map(Number);
+    cv.width = W; cv.height = H; img = new ImageData(W, H);
+    synced = false; booted = false; bootStart = performance.now(); $('log').textContent = '';
     ov('Booting', 'UEFI hands over to baros.efi; the kernel sets up paging, the heap, PS/2 and the window manager, then paints the desktop.', false, true);
+    worker = makeThread();
+    // A worker that fails to start (say, a strict content policy) falls back to this thread.
+    worker.onerror = e => { if (worker.kind === 'worker' && !booted) { e.preventDefault(); useWorker = false; powerOn(); } };
+    worker.onmessage = onThread;
     running = true;
-    requestAnimationFrame(frame);
+    worker.postMessage({ t: 'start', module: wasmModule, w: W, h: H, efi: hasEmbedded ? null : efiBytes, clock: clockNow() });
+    $('sState').textContent = 'booting';
   } catch (err) {
     running = false;
     ov('Could not start', String(err.message || err), true, false);
   }
 }
-
-function setClock() {
-  const d = new Date();
-  E.emu_set_clock(d.getFullYear(), d.getMonth() + 1, d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds());
-}
-
-function readLog() {
-  const n = E.emu_serial_len();
-  if (n === logLen) return;
-  const bytes = new Uint8Array(E.memory.buffer, E.emu_serial() + logLen, n - logLen);
-  const text = new TextDecoder().decode(bytes).replace(/\r/g, '');
-  logLen = n;
-  const pre = $('log');
-  pre.textContent += text;
-  if (pre.textContent.length > 60000) pre.textContent = pre.textContent.slice(-40000);
-  pre.scrollTop = pre.scrollHeight;
-  if (!booted && pre.textContent.includes('desktop up')) {
-    booted = true;
-    ov(null);
-    $('sState').textContent = 'running';
-  }
-  if (!booted) {
-    const steps = ['loaded baros.efi', 'ExitBootServices', 'memory:', 'ps/2:', 'desktop up'];
-    const done = steps.filter(s => pre.textContent.includes(s)).length;
-    $('barFill').style.width = (10 + done * 18) + '%';
-  }
-}
-
-function frame() {
-  if (!running) return;
-  const t0 = performance.now();
-  let st = 0;
-  for (;;) {
-    st = E.emu_run(40000, performance.now());
-    if (st >= 2) break;
-    if (st === 1 && E.emu_ms_to_tick(performance.now()) > 0) break;
-    if (performance.now() - t0 > 13) break;
-  }
-  busy += performance.now() - t0;
-  if (E.emu_screen_update()) {
-    if (!img || img.width !== W) img = new ImageData(W, H);
-    img.data.set(new Uint8Array(E.memory.buffer, E.emu_screen(), W * H * 4));
-    ctx.putImageData(img, 0, 0);
-  }
-  readLog();
-  if (!synced && booted && E.emu_mouse_ready()) {
-    E.emu_mouse(-4096, -4096, 0, 0); // pin the guest cursor to the top-left corner
-    curX = 0; curY = 0; synced = true;
-  }
-  const now = performance.now();
-  if (now - mipsT > 1000) {
-    const n = E.emu_instructions();
-    $('sMips').textContent = (busy > 1 ? ((n - mipsN) / busy / 1000).toFixed(0) : '0') + ' MIPS, CPU ' + Math.min(100, busy / (now - mipsT) * 100).toFixed(0) + '% busy';
-    busy = 0;
-    $('sInsns').textContent = (n / 1e6).toFixed(0) + ' M instructions';
-    if (!booted) $('sState').textContent = 'booting ' + ((now - bootStart) / 1000).toFixed(0) + ' s';
-    mipsN = n; mipsT = now;
-    if (now % 60000 < 1100) setClock();
-  }
-  if (st === 2) {
-    running = false; $('sState').textContent = 'off';
-    ov('BarOS powered off', 'The kernel wrote to the ACPI power port. Press Power to boot it again.', true, false);
-    return;
-  }
-  if (st === 3 || st === 4) {
-    resets = resets.filter(t => now - t < 20000); resets.push(now);
-    if (st === 4 || resets.length > 2) {
-      running = false; $('logBox').open = true; $('sState').textContent = 'stopped';
-      ov('The machine stopped', 'It crashed or kept resetting; the serial console below says why.', true, false);
-      return;
+function onThread({ data: m }) {
+  if (this !== worker) return; // a stale thread from before a reset
+  switch (m.t) {
+    case 'frame':
+      img.data.set(m.px);
+      ctx.putImageData(img, 0, 0);
+      worker.postMessage({ t: 'frameDone' });
+      break;
+    case 'log': {
+      const pre = $('log');
+      pre.textContent += m.text.replace(/\r/g, '');
+      if (pre.textContent.length > 60000) pre.textContent = pre.textContent.slice(-40000);
+      pre.scrollTop = pre.scrollHeight;
+      if (!booted && pre.textContent.includes('desktop up')) {
+        booted = true;
+        ov(null);
+        $('sState').textContent = 'running';
+        worker.postMessage({ t: 'sync' });
+      }
+      if (!booted) {
+        const steps = ['loaded baros.efi', 'ExitBootServices', 'memory:', 'ps/2:', 'desktop up'];
+        const done = steps.filter(s => pre.textContent.includes(s)).length;
+        $('barFill').style.width = (10 + done * 18) + '%';
+      }
+      break;
     }
-    $('sState').textContent = 'rebooting';
-    running = false; powerOn();
-    return;
+    case 'synced': curX = 0; curY = 0; synced = true; break;
+    case 'stats': {
+      $('sMips').textContent = (m.busy > 1 ? (m.dn / m.busy / 1000).toFixed(0) : '0') + ' MIPS, CPU ' +
+        Math.min(100, m.busy / m.span * 100).toFixed(0) + '% busy (' + worker.kind + ')';
+      $('sInsns').textContent = (m.n / 1e6).toFixed(0) + ' M instructions';
+      if (!booted) $('sState').textContent = 'booting ' + ((performance.now() - bootStart) / 1000).toFixed(0) + ' s';
+      if (Date.now() % 60000 < 1100) worker.postMessage({ t: 'clock', clock: clockNow() });
+      break;
+    }
+    case 'power': {
+      const st = m.st, now = performance.now();
+      running = false;
+      if (st === 5) { $('logBox').open = true; ov('Could not start', 'The image did not load (see the serial console).', true, false); return; }
+      if (st === 2) {
+        $('sState').textContent = 'off';
+        ov('BarOS powered off', 'The kernel wrote to the ACPI power port. Press Power to boot it again.', true, false);
+        return;
+      }
+      resets = resets.filter(t => now - t < 20000); resets.push(now);
+      if (st === 4 || resets.length > 2) {
+        $('logBox').open = true; $('sState').textContent = 'stopped';
+        ov('The machine stopped', 'It crashed or kept resetting; the serial console below says why.', true, false);
+        return;
+      }
+      $('sState').textContent = 'rebooting';
+      powerOn();
+      break;
+    }
   }
-  requestAnimationFrame(frame);
 }
 
 // ---------------------------------------------------------------- keyboard
 function sendCode(code, down) {
-  if (!E || !running) return;
-  if (code in EXT) { E.emu_key(0xe0); E.emu_key(EXT[code] | (down ? 0 : 0x80)); }
-  else if (code in SC) E.emu_key(SC[code] | (down ? 0 : 0x80));
+  if (!running) return;
+  if (code in EXT) send({ t: 'key', b: [0xe0, EXT[code] | (down ? 0 : 0x80)] });
+  else if (code in SC) send({ t: 'key', b: [SC[code] | (down ? 0 : 0x80)] });
 }
 function tap(code) {
   const mods = [];
@@ -293,7 +378,7 @@ $('keys').addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b) return;
   const k = b.dataset.k;
   if (k === 'kbd') { kbd.focus(); return; }
-  if (k === 'reset') { if (E) { running = false; powerOn(); } return; }
+  if (k === 'reset') { if (worker) { running = false; powerOn(); } return; }
   if (k === 'ctrl' || k === 'alt') { sticky[k] = !sticky[k]; b.classList.toggle('on', sticky[k]); return; }
   if (k.startsWith('combo:')) {
     const [m, key] = k.slice(6).split('+');
@@ -310,7 +395,7 @@ function guestXY(e) {
 function moveTo(x, y, buttons) {
   x = Math.max(0, Math.min(W - 1, x)); y = Math.max(0, Math.min(H - 1, y));
   const dx = x - curX, dy = y - curY;
-  if (dx || dy || buttons !== btns) E.emu_mouse(dx, dy, 0, buttons);
+  if (dx || dy || buttons !== btns) send({ t: 'mouse', dx, dy, wh: 0, b: buttons });
   curX = x; curY = y; btns = buttons;
 }
 const touches = new Map();
@@ -339,7 +424,7 @@ cv.addEventListener('pointermove', e => {
   if (touches.size === 2 && twoFinger !== null) {
     const avg = [...touches.values()].reduce((a, p) => a + p[1], 0) / 2;
     const steps = Math.trunc((avg - twoFinger) / 24);
-    if (steps) { E.emu_mouse(0, 0, -steps, btns); twoFinger += steps * 24; }
+    if (steps) { send({ t: 'mouse', dx: 0, dy: 0, wh: -steps, b: btns }); twoFinger += steps * 24; }
     return;
   }
   if (touches.size === 1) moveTo(x, y, dragging ? 1 : 0);
@@ -359,7 +444,7 @@ cv.addEventListener('contextmenu', e => e.preventDefault());
 cv.addEventListener('wheel', e => {
   if (!running || !synced) return;
   e.preventDefault();
-  E.emu_mouse(0, 0, e.deltaY > 0 ? 1 : -1, btns);
+  send({ t: 'mouse', dx: 0, dy: 0, wh: e.deltaY > 0 ? 1 : -1, b: btns });
 }, { passive: false });
 
 $('power').addEventListener('click', powerOn);

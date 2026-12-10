@@ -32,7 +32,7 @@ pub(crate) const RSP: usize = 4;
 
 #[inline(always)]
 pub(crate) fn mask(sz: u8) -> u64 {
-    if sz == 8 { u64::MAX } else { (1u64 << (sz * 8)) - 1 }
+    u64::MAX >> (64 - sz as u32 * 8)
 }
 
 #[inline(always)]
@@ -549,9 +549,13 @@ impl M {
             while n < budget {
                 let start = self.rip;
                 n += 1;
-                if let Err(ex) = self.step_cached() {
-                    self.fault(ex, start);
-                    break;
+                match self.step_cached() {
+                    Ok(false) => continue, // fast kinds never touch IF, HLT, ports or power
+                    Ok(true) => {}
+                    Err(ex) => {
+                        self.fault(ex, start);
+                        break;
+                    }
                 }
                 if self.halted || self.shadow || self.power != Power::On
                     || (self.pic[0].irr != 0 && self.fl & IF != 0) {

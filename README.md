@@ -192,9 +192,11 @@ python3 -m http.server -d build/web 8000  # then open http://localhost:8000
 ```
 
 Mouse, keyboard and touch work (tap = click, drag = drag, two fingers = wheel);
-the page has an on-screen key row for iPad. Boot takes 15-20 s in a browser
-(about 750M instructions; most of it is the kernel painting its wallpaper).
-Interpreter speed is about 120-135 MIPS in Chrome (a decoded-instruction cache plus lazy flags), 175 natively; the desktop is up about 9 s after power on.
+the page has an on-screen key row for iPad. The emulator runs in a Web Worker
+(falling back to the page's thread if workers are blocked) at about 120-145
+MIPS in Chrome (a decoded-instruction cache plus lazy flags), 175 natively.
+The desktop is up about 6.5 s after power on: about 760M instructions, most of
+them the kernel painting its wallpaper.
 
 Testing tools in `web/emu`:
 
