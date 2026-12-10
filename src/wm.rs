@@ -338,6 +338,11 @@ impl Wm {
                     self.close(id);
                 }
             }
+            Key::Tab if ev.alt => {
+                if self.windows.len() > 1 {
+                    self.raise(0); // bottom window to the top: cycles through all of them
+                }
+            }
             _ => {
                 let Some(win) = self.windows.last_mut() else { return };
                 let id = win.id;
