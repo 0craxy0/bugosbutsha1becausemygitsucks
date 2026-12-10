@@ -229,9 +229,10 @@ impl Wm {
         let (ww, wh) = app.size();
         let (ww, wh) = (ww.min(self.w as i32 - 40), wh.min(self.h as i32 - 40));
         let k = (self.windows.len() % 6) as i32;
-        let x = (self.w as i32 - ww) / 2 + 40 + k * 32;
-        let y = self.h as i32 / 10 + k * 32;
-        let rect = Rect::new(x.min(self.w as i32 - ww), y.min(self.h as i32 - wh), ww, wh);
+        // Centered, cascading by 32 px per open window, always fully on screen.
+        let x = ((self.w as i32 - ww) / 2 + k * 32).min(self.w as i32 - ww);
+        let y = (self.h as i32 / 10 + k * 32).min(self.h as i32 - wh);
+        let rect = Rect::new(x, y, ww, wh);
         self.unfocus_top();
         self.windows.push(Window { id, rect, app, buf: Vec::new(), stale: true });
         self.mark(footprint(rect));

@@ -191,11 +191,22 @@ pub struct Terminal {
     /// The program that owns the keyboard, while one runs.
     foreground: Option<(u64, &'static str)>,
     title: String,
+    /// Earlier commands, oldest first; `recall` indexes it while browsing.
+    history: Vec<String>,
+    recall: Option<usize>,
 }
 
 impl Terminal {
     fn new(window: usize) -> Self {
-        let mut t = Self { window, lines: Vec::new(), input: String::new(), foreground: None, title: String::new() };
+        let mut t = Self {
+            window,
+            lines: Vec::new(),
+            input: String::new(),
+            foreground: None,
+            title: String::new(),
+            history: Vec::new(),
+            recall: None,
+        };
         t.lines.push(String::new());
         t.print("BarOS terminal. Type help for commands, or a program name to run it.\n");
         t.set_title();
@@ -299,8 +310,25 @@ impl Terminal {
             Key::Backspace => {
                 self.input.pop();
             }
+            Key::Up | Key::Down => {
+                let n = self.history.len();
+                self.recall = match (ev.key, self.recall) {
+                    (Key::Up, None) if n > 0 => Some(n - 1),
+                    (Key::Up, Some(i)) => Some(i.saturating_sub(1)),
+                    (Key::Down, Some(i)) if i + 1 < n => Some(i + 1),
+                    _ => None,
+                };
+                self.input = self.recall.map_or_else(String::new, |i| self.history[i].clone());
+            }
             Key::Enter => {
                 let cmd = core::mem::take(&mut self.input);
+                self.recall = None;
+                if !cmd.trim().is_empty() && self.history.last() != Some(&cmd) {
+                    self.history.push(cmd.clone());
+                    if self.history.len() > 50 {
+                        self.history.remove(0);
+                    }
+                }
                 let echo = alloc::format!("{PROMPT}{cmd}\n");
                 self.print(&echo);
                 return self.run(cmd.trim());
@@ -317,7 +345,7 @@ impl Terminal {
         match cmd {
             "" => {}
             "help" => out.push_str(
-                "help\tthis list\nclear\tclear the screen (Ctrl+L)\necho TEXT\tprint TEXT\n\
+                "help\tthis list (Up/Down recall earlier commands)\nclear\tclear the screen (Ctrl+L)\necho TEXT\tprint TEXT\n\
                  date\tdate and time\nuptime\ttime since boot\nmem\tmemory use\nps\tprocesses\n\
                  programs\tprograms you can run\nrun NAME\tstart a program (or just type NAME)\n\
                  kill PID\tstop a process (Ctrl+C stops the one running here)\n\
@@ -355,7 +383,7 @@ impl Terminal {
                 let (free, total) = mem::heap_usage();
                 let (used, frames) = mem::frame_usage();
                 let _ = writeln!(out, "kernel heap\t{} of {} MiB free", free >> 20, total >> 20);
-                let _ = writeln!(out, "page frames\t{} of {} MiB in use", used / 256, frames / 256);
+                let _ = writeln!(out, "page frames\t{} KiB of {} MiB in use", used * 4, frames / 256);
             }
             "ps" => {
                 out.push_str("PID\tSTATE\tCPU s\tMEMORY\tNAME\n");
