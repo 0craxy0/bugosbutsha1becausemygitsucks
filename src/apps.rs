@@ -201,8 +201,10 @@ pub struct Terminal {
     /// Logical lines; the last one is still being written to.
     lines: Vec<String>,
     input: String,
-    /// The program that owns the keyboard, while one runs.
+    /// The running program (the last one of a pipeline), while one runs.
     foreground: Option<(u64, &'static str)>,
+    /// Who gets typed keys: the first program of the pipeline.
+    stdin_pid: u64,
     title: String,
     /// Earlier commands, oldest first; `recall` indexes it while browsing.
     history: Vec<String>,
@@ -220,6 +222,7 @@ impl Terminal {
             lines: Vec::new(),
             input: String::new(),
             foreground: None,
+            stdin_pid: 0,
             title: String::new(),
             history: Vec::new(),
             recall: None,
@@ -325,11 +328,15 @@ impl Terminal {
             }
             _ => self.scroll = 0,
         }
-        if let Some((pid, _)) = self.foreground {
+        if let Some((last, _)) = self.foreground {
+            let pid = self.stdin_pid;
             match ev.key {
                 Key::Char(b'c') if ev.ctrl => {
-                    task::kill(pid, "^C\n");
+                    for p in task::pids_owned_by(self.window) {
+                        task::kill(p, if p == last { "^C\n" } else { "" });
+                    }
                 }
+                Key::Char(b'd') if ev.ctrl => task::send_eof(pid),
                 Key::Char(ch) if !ev.ctrl => task::send_key(pid, ch),
                 Key::Enter => task::send_key(pid, b'\n'),
                 Key::Backspace => task::send_key(pid, 8),
@@ -381,6 +388,12 @@ impl Terminal {
     }
 
     fn run(&mut self, line: &str) -> Action {
+        if line.contains('|') {
+            let mut out = String::new();
+            self.start_pipeline(line, &mut out);
+            self.print(&out);
+            return Action::Redraw;
+        }
         let (cmd, arg) = line.split_once(' ').map_or((line, ""), |(c, a)| (c, a.trim()));
         let mut out = String::new();
         let mut action = Action::Redraw;
@@ -389,7 +402,7 @@ impl Terminal {
             "help" => out.push_str(
                 "help\tthis list (Up/Down recall commands, PageUp or wheel scrolls)\nclear\tclear the screen (Ctrl+L)\necho TEXT\tprint TEXT; add > FILE to write a file, >> FILE to append\n\
                  date\tdate and time\nuptime\ttime since boot\nmem\tmemory use\nps\tprocesses\n\
-                 programs\tprograms you can run\nrun NAME\tstart a program (or just type NAME ARGS)\n\
+                 programs\tprograms you can run\nrun NAME\tstart a program (or just type NAME ARGS)\nA | B\tpipe program A's output into B (Ctrl+D ends typed input)\n\
                  kill PID\tstop a process (Ctrl+C stops the one running here)\n\
                  open APP\topen terminal, notes or monitor (also F1-F3)\n\
                  ls\tfiles on the RAM disk\ncat FILE\tprint a file\nrm FILE\tdelete a file\n\
@@ -520,6 +533,45 @@ impl Terminal {
         action
     }
 
+    /// `a ARGS | b ARGS | ...`: programs only (not shell commands).
+    fn start_pipeline(&mut self, line: &str, out: &mut String) {
+        let mut stages = Vec::new();
+        for part in line.split('|') {
+            let part = part.trim();
+            let (name, args) = part.split_once(' ').map_or((part, ""), |(n, a)| (n, a.trim()));
+            match programs::find(name) {
+                Some(p) => stages.push((p, args)),
+                None if name.is_empty() => return out.push_str("usage: PROGRAM ARGS | PROGRAM ARGS\n"),
+                None => {
+                    let _ = writeln!(out, "{name}: not a program (only programs can be piped; type programs)");
+                    return;
+                }
+            }
+        }
+        // Start readers first, so each writer can be connected before it runs.
+        let mut pids: Vec<u64> = Vec::new();
+        for (p, args) in stages.iter().rev() {
+            match task::spawn(p.name, p.elf, self.window, args) {
+                Ok(pid) => {
+                    if let Some(&reader) = pids.last() {
+                        task::pipe(pid, reader);
+                    }
+                    pids.push(pid);
+                }
+                Err(e) => {
+                    let _ = writeln!(out, "{}: cannot start: {e}", p.name);
+                    for &pid in &pids {
+                        task::kill(pid, "");
+                    }
+                    return;
+                }
+            }
+        }
+        self.foreground = Some((pids[0], stages[stages.len() - 1].0.name));
+        self.stdin_pid = pids[pids.len() - 1];
+        self.set_title();
+    }
+
     fn start(&mut self, name: &str, args: &str, out: &mut String) {
         let Some(p) = programs::find(name) else {
             let _ = writeln!(out, "{name}: command not found. Type help, or programs.");
@@ -528,6 +580,7 @@ impl Terminal {
         match task::spawn(p.name, p.elf, self.window, args) {
             Ok(pid) => {
                 self.foreground = Some((pid, p.name));
+                self.stdin_pid = pid;
                 self.set_title();
             }
             Err(e) => {

@@ -55,6 +55,10 @@ pub struct Task {
     pub owner: usize,
     /// Command-line arguments (everything after the program name).
     args: String,
+    /// Pipe: this task's output feeds that task's input instead of the terminal.
+    pub pipe_to: Option<u64>,
+    /// No more input will come (writer exited, or Ctrl+D): `read` returns 0.
+    pub eof: bool,
 }
 
 impl Task {
@@ -120,6 +124,8 @@ pub fn init() {
             cpu_ticks: 0,
             owner: usize::MAX,
             args: String::new(),
+            pipe_to: None,
+            eof: false,
         });
     });
 }
@@ -208,9 +214,8 @@ impl Scheduler {
                 } else if b == 0 {
                     (0, false)
                 } else if t.output.len() >= OUT_CAP {
-                    // The terminal has not caught up: block by rewinding to the
-                    // 2-byte `int 0x80`, so the call runs again once rescheduled.
-                    frame.rip -= 2;
+                    // The terminal (or pipe reader) has not caught up.
+                    block(t, frame, ticks);
                     return true;
                 } else {
                     let n = (b as usize).min(OUT_CAP - t.output.len());
@@ -250,11 +255,32 @@ impl Scheduler {
                     _ => (u64::MAX, false),
                 }
             }
+            10 => {
+                // read(buf, len) -> bytes read; 0 = end of input. Blocks while empty.
+                if !t.user_range_ok(a, b) {
+                    (u64::MAX, false)
+                } else if t.input.is_empty() && !t.eof && b > 0 {
+                    block(t, frame, ticks);
+                    return true;
+                } else {
+                    let n = (b as usize).min(t.input.len());
+                    let bytes: Vec<u8> = t.input.drain(..n).collect();
+                    t.copy_out(a, b, &bytes);
+                    (n as u64, false)
+                }
+            }
             _ => (u64::MAX, false),
         };
         frame.rax = ret;
         switch
     }
+}
+
+/// Retries the current system call later: rewinds to the 2-byte `int 0x80`
+/// and sleeps one tick, so a blocked task doesn't spin the CPU.
+fn block(t: &mut Task, frame: &mut Frame, ticks: u64) {
+    frame.rip -= 2;
+    t.state = State::Sleeping { until: ticks + 1 };
 }
 
 // ---------------------------------------------------------------- spawning
@@ -301,9 +327,54 @@ pub fn spawn(name: &'static str, elf: &[u8], owner: usize, args: &str) -> Result
             cpu_ticks: 0,
             owner,
             args: String::from(args),
+            pipe_to: None,
+            eof: false,
         });
         pid
     }))
+}
+
+/// Sends `writer`'s output to `reader`'s input (`writer | reader`).
+pub fn pipe(writer: u64, reader: u64) {
+    SCHED.with(|s| {
+        if let Some(t) = s.tasks.iter_mut().find(|t| t.pid == writer) {
+            t.pipe_to = Some(reader);
+        }
+    });
+}
+
+/// Ctrl+D: `pid` gets no more input once its queue is read.
+pub fn send_eof(pid: u64) {
+    SCHED.with(|s| {
+        if let Some(t) = s.tasks.iter_mut().find(|t| t.pid == pid) {
+            t.eof = true;
+        }
+    });
+}
+
+/// Moves piped output into readers' input queues (bounded, so a fast
+/// writer blocks), signals end of input when a writer is done, and stops
+/// writers whose reader is gone (like SIGPIPE: code 141).
+fn pump(tasks: &mut [Task]) {
+    for i in 1..tasks.len() {
+        let Some(reader) = tasks[i].pipe_to else { continue };
+        let exited = matches!(tasks[i].state, State::Exited(_));
+        let Some(j) = tasks.iter().position(|t| t.pid == reader && !matches!(t.state, State::Exited(_))) else {
+            tasks[i].output.clear();
+            tasks[i].pipe_to = None;
+            if !exited {
+                tasks[i].state = State::Exited(128 + 13);
+            }
+            continue;
+        };
+        let take = OUT_CAP.saturating_sub(tasks[j].input.len()).min(tasks[i].output.len());
+        let chunk: Vec<u8> = tasks[i].output.drain(..take).collect();
+        tasks[j].input.extend(chunk);
+        if exited && tasks[i].output.is_empty() {
+            tasks[j].eof = true;
+            tasks[i].pipe_to = None;
+        }
+    }
 }
 
 /// Marks `pid` exited (from task 0: the task is not running right now).
@@ -331,15 +402,17 @@ pub fn collect(mut sink: impl FnMut(usize, u64, &[u8]), reaped: &mut Vec<Reaped>
     let mut out: Vec<(usize, u64, Vec<u8>)> = Vec::new();
     let mut dead: Vec<Task> = Vec::new();
     SCHED.with(|s| {
+        pump(&mut s.tasks);
         for t in s.tasks.iter_mut().skip(1) {
-            if !t.output.is_empty() {
+            if !t.output.is_empty() && t.pipe_to.is_none() {
                 out.push((t.owner, t.pid, core::mem::take(&mut t.output)));
             }
         }
         // Task 0 is current while it runs this, so removing others is safe.
         let mut i = 1;
         while i < s.tasks.len() {
-            if matches!(s.tasks[i].state, State::Exited(_)) {
+            // An exited writer stays until its pipe has drained.
+            if matches!(s.tasks[i].state, State::Exited(_)) && s.tasks[i].pipe_to.is_none() {
                 dead.push(s.tasks.remove(i));
             } else {
                 i += 1;

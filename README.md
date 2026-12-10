@@ -22,7 +22,7 @@ built-in apps.
 - **Processes**: user programs are ELF files built from `user/` and embedded
   in the image. They run in ring 3, are preempted every 10 ms, and call the
   kernel with `int 0x80` (exit, write, read key, yield, sleep, uptime, pid,
-  arguments, read file, write file).
+  arguments, read file, write file, read input).
   A process that faults (for example by touching kernel memory) is stopped
   with "Segmentation fault"; the rest of the system keeps running.
 - **Desktop**: the glass clock over water caustics, now with a launcher in
@@ -30,7 +30,7 @@ built-in apps.
 - **Apps**:
   - **Terminal**: `help`, `clear`, `echo` (with `> FILE` / `>> FILE`),
     `date`, `uptime`, `mem`, `ps`, `programs`, `run NAME ARGS` (or just `NAME ARGS`),
-    `kill PID`, `open APP`, `ls`, `cat`, `rm`, `notes FILE`, `reboot`,
+    `A | B` pipes, `kill PID`, `open APP`, `ls`, `cat`, `rm`, `notes FILE`, `reboot`,
     `shutdown`. Ctrl+C stops the running program, Up/Down recall commands,
     PageUp/PageDown or the mouse wheel scroll back.
   - **Notes**: a text editor for RAM-disk files (arrows, Home/End, Delete;
@@ -39,7 +39,8 @@ built-in apps.
 - **RAM disk**: a flat directory of files in memory (lost at power-off).
 - **Programs** (`user/src/bin`): `hello [NAME]`, `ask`, `countdown`,
   `primes` (runs until Ctrl+C, to show preemption), `crash` (shows memory
-  protection), `yes` (floods output; Ctrl+C still works) and `wc FILE...`.
+  protection), `yes` (floods output; Ctrl+C still works) and `wc [FILE...]` (counts its
+  input without files: `hello | wc`).
 
 **Not verified yet:** this kernel in VirtualBox or on real hardware (the
 previous, firmware-only desktop did boot in VirtualBox).

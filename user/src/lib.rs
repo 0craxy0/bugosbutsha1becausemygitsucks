@@ -20,6 +20,7 @@ pub const SYS_PID: u64 = 6;
 pub const SYS_ARGS: u64 = 7;
 pub const SYS_READ_FILE: u64 = 8;
 pub const SYS_WRITE_FILE: u64 = 9;
+pub const SYS_READ: u64 = 10;
 
 #[inline]
 fn syscall(n: u64, a: u64, b: u64) -> u64 {
@@ -64,9 +65,25 @@ pub fn exit(code: i32) -> ! {
     unreachable!("the kernel never returns from exit")
 }
 
-/// Writes bytes to the terminal that started this program.
-pub fn write(bytes: &[u8]) {
-    syscall(SYS_WRITE, bytes.as_ptr() as u64, bytes.len() as u64);
+/// Writes bytes to the terminal that started this program (or to the next
+/// program in a pipe). Blocks while the reader is behind.
+pub fn write(mut bytes: &[u8]) {
+    while !bytes.is_empty() {
+        let n = syscall(SYS_WRITE, bytes.as_ptr() as u64, bytes.len() as u64);
+        if n == u64::MAX || n == 0 {
+            return;
+        }
+        bytes = &bytes[(n as usize).min(bytes.len())..];
+    }
+}
+
+/// Reads input (piped from the previous program, or typed keys) into `buf`.
+/// Blocks until some arrives; returns 0 at the end of input.
+pub fn read(buf: &mut [u8]) -> usize {
+    match syscall(SYS_READ, buf.as_mut_ptr() as u64, buf.len() as u64) {
+        u64::MAX => 0,
+        n => n as usize,
+    }
 }
 
 /// Next key typed into the terminal, if any (ASCII; '\n' for Enter, 8 for Backspace).
