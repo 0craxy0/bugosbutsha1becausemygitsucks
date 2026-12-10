@@ -1,0 +1,23 @@
+[package]
+name = "baros-user"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# User-mode programs for BarOS. Built for x86_64-unknown-none (ring 3, no
+# OS libraries) by the kernel's build.rs and embedded in the boot image.
+# They talk to the kernel only through `int 0x80` (see src/lib.rs).
+
+# Not part of any parent workspace.
+[workspace]
+
+[lib]
+name = "baros"
+path = "src/lib.rs"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"

@@ -1,0 +1,3 @@
+[build]
+# BarOS currently runs only as an x86_64 UEFI application.
+target = "x86_64-unknown-uefi"

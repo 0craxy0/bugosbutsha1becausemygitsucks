@@ -1,0 +1,3 @@
+[build]
+# Overrides the repository-level UEFI target: this harness runs on the host.
+target = "host-tuple"

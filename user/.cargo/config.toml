@@ -1,0 +1,4 @@
+[build]
+# Ring-3 programs: freestanding ELF, soft-float (no SSE state to save on
+# task switches), static-pie (the kernel loader applies the relocations).
+target = "x86_64-unknown-none"

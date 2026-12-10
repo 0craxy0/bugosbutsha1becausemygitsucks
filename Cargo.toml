@@ -1,0 +1,13 @@
+[package]
+name = "baros"
+version = "0.2.0"
+edition = "2024"
+publish = false
+
+# No dependencies on purpose: the UEFI definitions BarOS uses live in src/uefi.rs.
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

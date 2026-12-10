@@ -1,0 +1,11 @@
+[package]
+name = "baros-preview"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Host-side harness: renders the real BarOS desktop code (src/) to a BMP and
+# runs the renderer's unit tests. Not part of the boot image.
+
+[profile.release]
+debug = false
