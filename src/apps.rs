@@ -421,7 +421,7 @@ impl Terminal {
             "help" => out.push_str(
                 "help\tthis list (Up/Down recall commands, PageUp or wheel scrolls)\nclear\tclear the screen (Ctrl+L)\necho TEXT\tprint TEXT; add > FILE to write a file, >> FILE to append\n\
                  date\tdate and time\nuptime\ttime since boot\nmem\tmemory use\nps\tprocesses\n\
-                 programs\tprograms you can run\nrun NAME\tstart a program (or just type NAME ARGS)\nA | B\tpipe program A's output into B (Ctrl+D ends typed input)\n\
+                 programs\tprograms you can run\nrun NAME\tstart a program (or just type NAME ARGS)\nA | B\tpipe A's output into program B, e.g. ps | wc (Ctrl+D ends typed input)\n\
                  kill PID\tstop a process (Ctrl+C stops the one running here)\n\
                  open APP\topen terminal, notes or monitor (also F1-F3)\n\
                  ls\tfiles on the RAM disk\ncat FILE\tprint a file\nrm FILE\tdelete a file\n\
@@ -552,10 +552,25 @@ impl Terminal {
         action
     }
 
-    /// `a ARGS | b ARGS | ...`: programs only (not shell commands).
+    /// `a ARGS | b ARGS | ...`. The first stage may be a shell command that
+    /// only prints (`ps | wc`): its text becomes the first program's input.
     fn start_pipeline(&mut self, line: &str, out: &mut String) {
+        const PRINTERS: [&str; 9] = ["echo", "cat", "ls", "ps", "mem", "date", "uptime", "help", "programs"];
+        let (first, rest) = line.split_once('|').expect("caller checked");
+        let first = first.trim();
+        let first_name = first.split(' ').next().unwrap_or("");
+        let mut feed = None;
+        let mut parts = line;
+        if programs::find(first_name).is_none() && PRINTERS.contains(&first_name) && !first.contains('>') {
+            // Run it with its output captured instead of shown.
+            let shown = core::mem::replace(&mut self.lines, alloc::vec![String::new()]);
+            self.run(first);
+            let text = core::mem::replace(&mut self.lines, shown).join("\n");
+            feed = Some(text);
+            parts = rest;
+        }
         let mut stages = Vec::new();
-        for part in line.split('|') {
+        for part in parts.split('|') {
             let part = part.trim();
             let (name, args) = part.split_once(' ').map_or((part, ""), |(n, a)| (n, a.trim()));
             match programs::find(name) {
@@ -588,6 +603,10 @@ impl Terminal {
         }
         self.foreground = Some((pids[0], stages[stages.len() - 1].0.name));
         self.stdin_pid = pids[pids.len() - 1];
+        if let Some(text) = feed {
+            task::send_input(self.stdin_pid, text.as_bytes());
+            task::send_eof(self.stdin_pid);
+        }
         self.set_title();
     }
 

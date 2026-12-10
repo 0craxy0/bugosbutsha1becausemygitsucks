@@ -31,7 +31,8 @@ built-in apps.
 - **Apps**:
   - **Terminal**: `help`, `clear`, `echo` (with `> FILE` / `>> FILE`),
     `date`, `uptime`, `mem`, `ps`, `programs`, `run NAME ARGS` (or just `NAME ARGS`),
-    `A | B` pipes, `kill PID`, `open APP`, `ls`, `cat`, `rm`, `notes FILE`, `reboot`,
+    pipes (`hello | wc`, `ps | grep wc`: a shell command may feed the
+    first program), `kill PID`, `open APP`, `ls`, `cat`, `rm`, `notes FILE`, `reboot`,
     `shutdown`. Ctrl+C stops the running program, Up/Down recall commands,
     PageUp/PageDown or the mouse wheel scroll back.
   - **Notes**: a text editor for RAM-disk files (arrows, Home/End, Delete;
@@ -40,8 +41,8 @@ built-in apps.
 - **RAM disk**: a flat directory of files in memory (lost at power-off).
 - **Programs** (`user/src/bin`): `hello [NAME]`, `ask`, `countdown`,
   `primes` (runs until Ctrl+C, to show preemption), `crash` (shows memory
-  protection), `yes` (floods output; Ctrl+C still works) and `wc [FILE...]` (counts its
-  input without files: `hello | wc`).
+  protection), `yes` (floods output; Ctrl+C still works) `wc [FILE...]` and
+  `grep TEXT [FILE...]` (both read their input when given no files).
 
 **Not verified yet:** this kernel in VirtualBox or on real hardware (the
 previous, firmware-only desktop did boot in VirtualBox).

@@ -13,14 +13,15 @@ macro_rules! program {
     };
 }
 
-pub static PROGRAMS: [Program; 7] = [
+pub static PROGRAMS: [Program; 8] = [
     program!("hello", "says hello from user space"),
     program!("primes", "counts primes until Ctrl+C (CPU-heavy)"),
     program!("ask", "asks your name"),
     program!("countdown", "counts down with sleep"),
     program!("crash", "touches kernel memory and gets stopped"),
     program!("yes", "prints lines as fast as it can until Ctrl+C"),
-    program!("wc", "counts lines, words and bytes: wc FILE"),
+    program!("wc", "counts lines, words and bytes: wc [FILE...]"),
+    program!("grep", "prints lines containing a text: grep TEXT [FILE...]"),
 ];
 
 pub fn find(name: &str) -> Option<&'static Program> {

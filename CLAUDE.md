@@ -80,7 +80,7 @@ Keep the owner's rules above; they are permanent.
   file, blocking read), pipes `a | b` (SIGPIPE-style 141, Ctrl+D = EOF), RAM disk, WM with frosted windows (drag/focus/close, Alt+Tab, Alt+F4),
   launcher clicks + hover, Terminal (history, scrollback, wheel), Notes editor,
   System monitor with CPU %, Ctrl+C, segfault isolation. Programs: hello, ask,
-  countdown, primes, crash, yes, wc. `cargo clippy --release` clean;
+  countdown, primes, crash, yes, wc, grep. `cargo clippy --release` clean;
   `cd tools/preview && cargo test`: 14 pass.
 - **Not verified in VirtualBox** with the new kernel. Risks there: PS/2 mouse
   needs `--mouse ps2`; NEM is slow (old desktop paint took ~1.3 s), the compositor
