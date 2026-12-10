@@ -137,9 +137,11 @@ pub fn power_off() -> ! {
                     }
                 }
             }
-            outw(p.pm1a, p.slp_a << 10 | 1 << 13);
+            // Read-modify-write: keep SCI_EN and the other control bits.
+            let set = |port: u16, typ: u16| outw(port, inw(port) & !(7 << 10) | typ << 10 | 1 << 13);
+            set(p.pm1a, p.slp_a);
             if p.pm1b != 0 {
-                outw(p.pm1b, p.slp_b << 10 | 1 << 13);
+                set(p.pm1b, p.slp_b);
             }
         }
         for _ in 0..10_000_000 {

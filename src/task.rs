@@ -205,6 +205,8 @@ impl Scheduler {
             1 => {
                 if !t.user_range_ok(a, b) {
                     (u64::MAX, false)
+                } else if b == 0 {
+                    (0, false)
                 } else if t.output.len() >= OUT_CAP {
                     // The terminal has not caught up: block by rewinding to the
                     // 2-byte `int 0x80`, so the call runs again once rescheduled.

@@ -183,6 +183,7 @@ fn caret(c: &mut Canvas, (x, y): (i32, i32)) {
 
 const PROMPT: &str = "bar $ ";
 const SCROLLBACK: usize = 400;
+const MAX_LINE: usize = 4096;
 
 pub struct Terminal {
     window: usize,
@@ -247,7 +248,13 @@ impl Terminal {
                 8 => {
                     line.pop();
                 }
-                b'\t' | 0x20..=0x7e => line.push(b as char),
+                b'\t' | 0x20..=0x7e => {
+                    // Hard-wrap very long lines so one never grows without bound.
+                    if line.len() >= MAX_LINE {
+                        self.lines.push(String::new());
+                    }
+                    self.lines.last_mut().expect("never empty").push(b as char);
+                }
                 _ => {}
             }
         }

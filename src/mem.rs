@@ -67,7 +67,7 @@ pub fn heap_usage() -> (usize, usize) {
 
 // ---------------------------------------------------------------- frames
 
-const MAX_REGIONS: usize = 64;
+const MAX_REGIONS: usize = 256;
 
 struct Frames {
     /// Usable [start, end) ranges, page aligned, above 1 MiB.
@@ -171,6 +171,8 @@ pub fn init(map: &MemoryMap, framebuffer_end: u64) -> Result<(), &'static str> {
             } else if f.count < MAX_REGIONS {
                 f.regions[f.count] = (start, end);
                 f.count += 1;
+            } else {
+                continue; // table full: this RAM stays unused (and uncounted)
             }
             f.total += (end - start) / PAGE;
         }

@@ -88,9 +88,13 @@ fn mouse_command(b: u8) -> bool {
 /// Enables both ports with interrupts and scancode translation, and turns
 /// on mouse reporting. Call with interrupts disabled. Returns whether a mouse answered.
 pub fn init() -> bool {
+    // SAFETY: status read. 0xFF means nothing answers at 0x64: no i8042.
+    if unsafe { inb(STATUS) } == 0xff {
+        return false;
+    }
     command(0xad); // disable keyboard port
     command(0xa7); // disable mouse port
-    while wait_read().is_some() {} // flush
+    flush();
     command(0x20);
     let config = wait_read().unwrap_or(0x41);
     command(0x60);
@@ -99,18 +103,46 @@ pub fn init() -> bool {
     command(0xae);
     command(0xa8);
     let mouse = mouse_command(0xf6) && mouse_command(0xf4);
-    while wait_read().is_some() {}
+    flush();
     mouse
 }
 
-/// IRQ1 / IRQ12 handlers: move the byte into its queue.
-pub fn on_irq(mouse: bool) {
+/// Drops pending bytes (bounded, in case the controller misbehaves).
+fn flush() {
+    for _ in 0..64 {
+        if wait_read().is_none() {
+            break;
+        }
+    }
+}
+
+/// Moves any byte already waiting into its queue. Call after reprogramming
+/// the PIC: a byte that arrived earlier holds IRQ1/12 high, and the PIC
+/// would never see a new edge, leaving that device dead.
+pub fn drain() {
+    for _ in 0..64 {
+        if !read_one() {
+            break;
+        }
+    }
+}
+
+/// IRQ1 / IRQ12 handler: move the waiting byte into its queue.
+pub fn on_irq() {
+    read_one();
+}
+
+/// Reads one byte if available, routed by the status register's AUX bit
+/// (not by which IRQ fired). Returns whether there was one.
+fn read_one() -> bool {
     // SAFETY: status/data reads acknowledge the controller's byte.
     unsafe {
-        if inb(STATUS) & 1 == 0 {
-            return;
+        let status = inb(STATUS);
+        if status & 1 == 0 || status == 0xff {
+            return false;
         }
         let b = inb(DATA);
-        if mouse { MOUSE.with(|r| r.push(b)) } else { KEYBOARD.with(|r| r.push(b)) }
+        if status & 0x20 != 0 { MOUSE.with(|r| r.push(b)) } else { KEYBOARD.with(|r| r.push(b)) }
     }
+    true
 }

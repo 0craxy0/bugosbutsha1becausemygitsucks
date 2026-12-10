@@ -21,6 +21,7 @@ use crate::uefi::Framebuffer;
 use crate::{kernel, rtc};
 
 pub const TITLE_H: i32 = 36;
+const MAX_WINDOWS: usize = 12;
 const RADIUS: i32 = 14;
 const SHADOW: i32 = 18;
 const SHADOW_DY: i32 = 8;
@@ -237,8 +238,12 @@ impl Wm {
         self.open_app(App::new(index, id));
     }
 
-    /// Opens `app` in a new window (its id is `self.next_id`).
+    /// Opens `app` in a new window (its id is `self.next_id`). Beyond
+    /// MAX_WINDOWS it does nothing: each window holds a full pixel buffer.
     fn open_app(&mut self, app: App) {
+        if self.windows.len() >= MAX_WINDOWS {
+            return;
+        }
         let id = self.next_id;
         self.next_id += 1;
         let (ww, wh) = app.size();

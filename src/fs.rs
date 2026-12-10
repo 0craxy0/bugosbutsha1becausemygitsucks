@@ -32,12 +32,11 @@ pub fn write(name: &str, data: &[u8], append: bool) -> Result<(), &'static str> 
     }
     FILES.with(|f| {
         if let Some(file) = f.iter_mut().find(|x| x.name == name) {
-            if !append {
-                file.data.clear();
-            }
-            if file.data.len() + data.len() > MAX_FILE {
+            let kept = if append { file.data.len() } else { 0 };
+            if kept + data.len() > MAX_FILE {
                 return Err("files are limited to 1 MiB");
             }
+            file.data.truncate(kept);
             file.data.extend_from_slice(data);
             return Ok(());
         }

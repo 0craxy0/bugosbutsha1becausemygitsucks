@@ -27,6 +27,8 @@ const KERNEL_STACK: usize = 256 * 1024;
 
 /// Entered with interrupts disabled, right after ExitBootServices.
 pub fn start(info: BootInfo) -> ! {
+    // The UEFI spec doesn't promise IF = 0 after ExitBootServices.
+    arch::disable_interrupts();
     crate::serial::init();
     kprintln!("BarOS kernel: boot services exited");
     // SAFETY: the boot stage reserved this block (LoaderData) for the heap.
@@ -73,6 +75,7 @@ extern "sysv64" fn kernel_main(info: &'static BootInfo) -> ! {
     let mut wm = wm::Wm::new(info.framebuffer, memory_mib, mouse);
     arch::init_local_apic();
     arch::init_pic_and_timer();
+    ps2::drain();
     kprintln!("desktop up; interrupts on");
     arch::enable_interrupts();
     wm.run()
@@ -84,6 +87,11 @@ pub extern "sysv64" fn interrupt_dispatch(frame: *mut Frame) -> *mut Frame {
     // SAFETY: isr_common passes a pointer to the frame it just pushed.
     let f = unsafe { &mut *frame };
     let vector = f.vector;
+    if vector == 2 {
+        // NMIs ignore IF and may land inside a `with` section: touch no state.
+        kprintln!("NMI at {:#x} (ignored)", f.rip);
+        return frame;
+    }
     SCHED.with(|s| match vector {
         0..=31 if f.is_user() => {
             let mut msg = alloc::string::String::from(task::exception_name(vector));
@@ -109,7 +117,7 @@ pub extern "sysv64" fn interrupt_dispatch(frame: *mut Frame) -> *mut Frame {
         }
         v if v == IRQ_BASE + arch::IRQ_KEYBOARD || v == IRQ_BASE + arch::IRQ_MOUSE => {
             let irq = v - IRQ_BASE;
-            ps2::on_irq(irq == arch::IRQ_MOUSE);
+            ps2::on_irq();
             arch::end_of_interrupt(irq);
             s.switch(frame, true) // input goes straight to the UI
         }

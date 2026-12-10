@@ -411,6 +411,7 @@ fn load_idt() {
 pub fn init_cpu() {
     load_gdt();
     load_idt();
+    disable_syscall_instruction();
 }
 
 // ---------------------------------------------------------------- local APIC
@@ -422,6 +423,24 @@ fn rdmsr(msr: u32) -> u64 {
     (hi as u64) << 32 | lo as u64
 }
 
+/// # Safety
+/// Writing an MSR changes CPU behaviour; callers own the register's meaning.
+unsafe fn wrmsr(msr: u32, value: u64) {
+    unsafe {
+        asm!("wrmsr", in("ecx") msr, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nostack, preserves_flags))
+    };
+}
+
+/// Turns off the `syscall` instruction (EFER.SCE): BarOS uses `int 0x80`,
+/// and firmware may have left SCE on with its own LSTAR target.
+pub fn disable_syscall_instruction() {
+    let efer = rdmsr(0xc000_0080);
+    if efer & 1 != 0 {
+        // SAFETY: clears only SCE; ring 3's `syscall` then raises #UD and kills the task.
+        unsafe { wrmsr(0xc000_0080, efer & !1) };
+    }
+}
+
 /// Puts the local APIC (if firmware enabled it) in "virtual wire" mode, so
 /// 8259 interrupts reach the CPU through LINT0, and masks its timer: BarOS
 /// uses the PIT, and a firmware-armed LAPIC timer would raise stray vectors.
@@ -429,6 +448,17 @@ pub fn init_local_apic() {
     let base = rdmsr(0x1b);
     if base & (1 << 11) == 0 {
         return; // APIC disabled: the 8259 is wired to the CPU directly
+    }
+    if base & (1 << 10) != 0 {
+        // x2APIC mode: the same registers, as MSRs (the MMIO page is dead).
+        // SAFETY: x2APIC MSRs exist when the mode bit is set; same values as below.
+        unsafe {
+            wrmsr(0x80f, rdmsr(0x80f) | 0x1ff);
+            wrmsr(0x832, 1 << 16);
+            wrmsr(0x835, 0x700);
+            wrmsr(0x836, 0x400);
+        }
+        return;
     }
     let mmio = base & 0x000f_ffff_ffff_f000;
     // SAFETY: the LAPIC registers are 32-bit MMIO at `mmio` (identity mapped,
@@ -492,11 +522,24 @@ pub fn end_of_interrupt(irq: u64) {
     }
 }
 
-/// Reboots through the keyboard controller's reset line.
+/// Reboots: keyboard-controller reset line, then the PCI reset register
+/// (0xCF9), then a deliberate triple fault, whichever works first.
 pub fn reboot() -> ! {
     disable_interrupts();
-    // SAFETY: 0xFE pulses the CPU reset line.
-    unsafe { outb(0x64, 0xfe) };
+    // SAFETY: each write asks the chipset to reset the machine.
+    unsafe {
+        outb(0x64, 0xfe);
+        for _ in 0..1_000_000 {
+            core::hint::spin_loop();
+        }
+        outb(0xcf9, 0x06);
+        for _ in 0..1_000_000 {
+            core::hint::spin_loop();
+        }
+        // An empty IDT turns the next exception into a triple fault (= reset).
+        let empty = DescriptorPointer { limit: 0, base: 0 };
+        asm!("lidt [{}]", "int3", in(reg) &empty, options(nostack));
+    }
     loop {
         halt();
     }
