@@ -195,6 +195,11 @@ fn caret(c: &mut Canvas, (x, y): (i32, i32)) {
 const PROMPT: &str = "bar $ ";
 const SCROLLBACK: usize = 400;
 const MAX_LINE: usize = 4096;
+/// Shell commands, for Tab completion.
+const COMMANDS: [&str; 19] = [
+    "help", "clear", "echo", "ls", "cat", "rm", "notes", "edit", "date", "uptime", "mem", "ps", "programs", "kill",
+    "open", "exit", "reboot", "shutdown", "run",
+];
 /// Shell commands that only print, so they can feed a pipe or a file.
 const PRINTERS: [&str; 9] = ["echo", "cat", "ls", "ps", "mem", "date", "uptime", "help", "programs"];
 
@@ -397,6 +402,7 @@ impl Terminal {
             Key::Backspace => {
                 self.input.pop();
             }
+            Key::Tab => self.complete(),
             Key::Up | Key::Down => {
                 let n = self.history.len();
                 self.recall = match (ev.key, self.recall) {
@@ -474,6 +480,36 @@ impl Terminal {
         Action::Redraw
     }
 
+    /// Tab: completes the word being typed: a command or program name at the
+    /// start of a command, else a file name. Several matches are listed.
+    fn complete(&mut self) {
+        let start = self.input.rfind([' ', '|', '>']).map_or(0, |i| i + 1);
+        let word = &self.input[start..];
+        let before = self.input[..start].trim_end();
+        let command = before.is_empty() || before.ends_with('|') || before == "run";
+        let mut names: Vec<String> = if command {
+            COMMANDS.iter().map(|c| String::from(*c)).chain(programs::PROGRAMS.iter().map(|p| String::from(p.name))).collect()
+        } else {
+            fs::list().into_iter().map(|(name, _)| name).collect()
+        };
+        names.retain(|n| n.starts_with(word));
+        names.sort();
+        names.dedup();
+        let Some(first) = names.first() else { return };
+        // Longest prefix all matches share.
+        let common = names.iter().fold(first.len(), |n, s| first.bytes().zip(s.bytes()).take(n).take_while(|(a, b)| a == b).count());
+        if names.len() == 1 {
+            let done = alloc::format!("{} ", &first[word.len()..]);
+            self.input.push_str(&done);
+        } else if common > word.len() {
+            let more = String::from(&first[word.len()..common]);
+            self.input.push_str(&more);
+        } else {
+            let list = alloc::format!("{PROMPT}{}\n{}\n", self.input, names.join("  "));
+            self.print(&list);
+        }
+    }
+
     /// Runs a shell command with its output returned instead of shown.
     fn capture(&mut self, cmd: &str) -> String {
         let shown = core::mem::replace(&mut self.lines, alloc::vec![String::new()]);
@@ -498,7 +534,7 @@ impl Terminal {
         match cmd {
             "" => {}
             "help" => out.push_str(
-                "help\tthis list (Up/Down recall commands, PageUp or wheel scrolls)\nclear\tclear the screen (Ctrl+L)\necho TEXT\tprint TEXT\nCMD > FILE\tsave the output in FILE (>> appends), e.g. ps > ps.txt\n\
+                "help\tthis list (Up/Down recall commands, Tab completes, PageUp or wheel scrolls)\nclear\tclear the screen (Ctrl+L)\necho TEXT\tprint TEXT\nCMD > FILE\tsave the output in FILE (>> appends), e.g. ps > ps.txt\n\
                  date\tdate and time\nuptime\ttime since boot\nmem\tmemory use\nps\tprocesses\n\
                  programs\tprograms you can run\nrun NAME\tstart a program (or just type NAME ARGS)\nA | B\tpipe A's output into program B, e.g. ps | wc (Ctrl+D ends typed input)\n\
                  kill PID\tstop a process (Ctrl+C stops the one running here)\n\

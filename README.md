@@ -35,7 +35,7 @@ built-in apps.
     pipes (`hello | wc`, `ps | grep wc`: a shell command may feed the
     first program), `kill PID`, `open APP`, `ls`, `cat`, `rm`, `notes FILE`, `reboot`,
     `shutdown`. Ctrl+C stops the running program, Up/Down recall commands,
-    PageUp/PageDown or the mouse wheel scroll back.
+    PageUp/PageDown or the mouse wheel scroll back, Tab completes names.
   - **Notes**: a text editor for RAM-disk files (arrows, Home/End, Delete;
     Ctrl+S saves). F2 opens `notes.txt`.
   - **System monitor**: uptime, memory, CPU use per process.
