@@ -22,7 +22,8 @@ built-in apps.
 - **Processes**: user programs are ELF files built from `user/` and embedded
   in the image. They run in ring 3, are preempted every 10 ms, and call the
   kernel with `int 0x80` (exit, write, yield, sleep, uptime, pid, arguments,
-  read file, write file, read input). The terminal echoes and edits typed
+  read file, write file, read input, open a window, show a frame, poll
+  input): programs can have their own windows, like `life`. The terminal echoes and edits typed
   lines and hands them over on Enter (Ctrl+D ends the input), like a Unix tty.
   A process that faults (for example by touching kernel memory) is stopped
   with "Segmentation fault"; the rest of the system keeps running.
@@ -45,7 +46,8 @@ built-in apps.
   `primes` (runs until Ctrl+C, to show preemption), `crash` (shows memory
   protection), `yes` (floods output; Ctrl+C still works) `wc [FILE...]` and
   `grep TEXT [FILE...]` (both read their input when given no files) and
-  `calc EXPR` (integer calculator; reads expressions line by line without one).
+  `calc EXPR` (integer calculator; reads expressions line by line without one),
+  and `life` (Game of Life in its own window).
 
 **Not verified yet:** this kernel in VirtualBox or on real hardware (the
 previous, firmware-only desktop did boot in VirtualBox).

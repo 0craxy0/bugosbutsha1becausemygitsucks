@@ -26,6 +26,8 @@ pub enum App {
     Terminal(Terminal),
     Notes(Notes),
     Monitor(Monitor),
+    /// A window owned by a user program (see `task::Gfx`).
+    User(UserWindow),
 }
 
 impl App {
@@ -42,6 +44,7 @@ impl App {
             App::Terminal(t) => t.title(),
             App::Notes(n) => &n.title,
             App::Monitor(_) => APPS[2],
+            App::User(u) => &u.title,
         }
     }
 
@@ -50,6 +53,7 @@ impl App {
             App::Terminal(_) => (760, 460),
             App::Notes(_) => (560, 420),
             App::Monitor(_) => (520, 380),
+            App::User(u) => (u.w as i32, u.h as i32 + crate::wm::TITLE_H),
         }
     }
 
@@ -58,6 +62,7 @@ impl App {
             App::Terminal(t) => t.draw(c, area, focused),
             App::Notes(n) => n.draw(c, area, focused),
             App::Monitor(m) => m.draw(c, area),
+            App::User(u) => u.draw(c, area),
         }
     }
 
@@ -66,6 +71,7 @@ impl App {
             App::Terminal(t) => t.key(ev),
             App::Notes(n) => n.key(ev),
             App::Monitor(_) => Action::None,
+            App::User(u) => u.key(ev),
         }
     }
 
@@ -77,7 +83,7 @@ impl App {
                 Action::Redraw
             }
             App::Notes(n) => n.wheel(clicks),
-            App::Monitor(_) => Action::None,
+            App::Monitor(_) | App::User(_) => Action::None,
         }
     }
 
@@ -938,6 +944,52 @@ impl Notes {
 /// Width `draw_row` would give `row`.
 fn measure(row: &[u8]) -> i32 {
     row.iter().fold(0, |x, &ch| if ch == b'\t' { x + TAB - x % TAB } else { x + glyph_w(ch) })
+}
+
+// ---------------------------------------------------------------- user windows
+
+/// Shows a user program's frames and sends it the keys typed into it:
+/// ASCII as is ('\n' Enter, 8 Backspace, 27 Escape), arrows as 0x80-0x83
+/// (up, down, left, right).
+pub struct UserWindow {
+    pub pid: u64,
+    w: usize,
+    h: usize,
+    title: String,
+    pub pixels: Vec<u32>,
+}
+
+impl UserWindow {
+    pub fn new(pid: u64, w: usize, h: usize, title: &str) -> Self {
+        Self { pid, w, h, title: String::from(title), pixels: alloc::vec![0; w * h] }
+    }
+
+    fn draw(&self, c: &mut Canvas, area: Rect) {
+        let w = self.w.min(area.w.max(0) as usize).min(c.w.saturating_sub(area.x as usize));
+        let h = self.h.min(area.h.max(0) as usize).min(c.h.saturating_sub(area.y as usize));
+        for y in 0..h {
+            let d = (area.y as usize + y) * c.w + area.x as usize;
+            c.px[d..d + w].copy_from_slice(&self.pixels[y * self.w..y * self.w + w]);
+        }
+    }
+
+    fn key(&self, ev: KeyEvent) -> Action {
+        let b = match ev.key {
+            Key::Char(ch) if !ev.ctrl => ch,
+            Key::Char(ch) if ch.is_ascii_lowercase() => ch - b'a' + 1, // Ctrl+letter
+            Key::Enter => b'\n',
+            Key::Backspace => 8,
+            Key::Tab => b'\t',
+            Key::Escape => 27,
+            Key::Up => 0x80,
+            Key::Down => 0x81,
+            Key::Left => 0x82,
+            Key::Right => 0x83,
+            _ => return Action::None,
+        };
+        task::send_input(self.pid, &[b]);
+        Action::None
+    }
 }
 
 // ---------------------------------------------------------------- monitor

@@ -20,6 +20,9 @@ pub const SYS_ARGS: u64 = 7;
 pub const SYS_READ_FILE: u64 = 8;
 pub const SYS_WRITE_FILE: u64 = 9;
 pub const SYS_READ: u64 = 10;
+pub const SYS_WINDOW: u64 = 11;
+pub const SYS_PRESENT: u64 = 12;
+pub const SYS_POLL: u64 = 13;
 
 #[inline]
 fn syscall(n: u64, a: u64, b: u64) -> u64 {
@@ -83,6 +86,35 @@ pub fn read(buf: &mut [u8]) -> usize {
         u64::MAX => 0,
         n => n as usize,
     }
+}
+
+/// Like `read`, but returns 0 at once when no input is waiting.
+pub fn poll(buf: &mut [u8]) -> usize {
+    match syscall(SYS_POLL, buf.as_mut_ptr() as u64, buf.len() as u64) {
+        u64::MAX => 0,
+        n => n as usize,
+    }
+}
+
+/// Keys as a program's own window delivers them through `read`/`poll`.
+pub mod keys {
+    pub const ESCAPE: u8 = 27;
+    pub const UP: u8 = 0x80;
+    pub const DOWN: u8 = 0x81;
+    pub const LEFT: u8 = 0x82;
+    pub const RIGHT: u8 = 0x83;
+}
+
+/// Opens a window of `w` x `h` pixels (16..=1024 x 16..=768) for this
+/// program. Keys typed into it arrive through `read`/`poll`; closing it ends
+/// the program. Only one per program.
+pub fn window(w: usize, h: usize, title: &str) -> bool {
+    syscall4(SYS_WINDOW, w as u64, h as u64, title.as_ptr() as u64, title.len() as u64) == 0
+}
+
+/// Shows a frame in the window: `w * h` pixels, 0x00RRGGBB, row by row.
+pub fn present(pixels: &[u32]) -> bool {
+    syscall(SYS_PRESENT, pixels.as_ptr() as u64, pixels.len() as u64) == 0
 }
 
 pub fn yield_now() {

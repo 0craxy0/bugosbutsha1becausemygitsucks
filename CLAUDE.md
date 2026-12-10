@@ -76,12 +76,13 @@ Keep the owner's rules above; they are permanent.
 ### State (0.3.0, verified in QEMU 8 + OVMF, TCG, 1920x1200 and 800x600)
 - Done and booted: ExitBootServices, kernel core, paging, heap, PS/2 kbd+mouse
   (wheel via IntelliMouse), RTC, serial log, ACPI S5 shutdown (pc + q35), reboot,
-  scheduler + ring-3 ELF programs + int 0x80 syscalls 0-10 (2 = old read_key, removed; incl. args, read/write
+  scheduler + ring-3 ELF programs + int 0x80 syscalls 0-13 (2 = old read_key, removed; 11-13 =
+  window/present/poll for programs' own windows, App::User in apps.rs; incl. args, read/write
   file, blocking read), pipes `a | b` (SIGPIPE-style 141, Ctrl+D = EOF),
   `> FILE`/`>> FILE` for builtins and programs, cooked terminal input, RAM disk, WM with frosted windows (drag/resize/focus/close, Alt+Tab, Alt+F4),
   launcher clicks + hover, Terminal (history, scrollback, wheel), Notes editor,
   System monitor with CPU %, Ctrl+C, segfault isolation. Programs: hello, ask,
-  countdown, primes, crash, yes, wc, grep, calc. `cargo clippy --release` clean;
+  countdown, primes, crash, yes, wc, grep, calc, life. `cargo clippy --release` clean;
   `cd tools/preview && cargo test`: 14 pass.
 - **Not verified in VirtualBox** with the new kernel. Risks there: PS/2 mouse
   needs `--mouse ps2`; NEM is slow (old desktop paint took ~1.3 s), the compositor

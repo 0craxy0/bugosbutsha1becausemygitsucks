@@ -62,7 +62,25 @@ pub struct Task {
     pub pipe_to: Option<u64>,
     /// No more input will come (writer exited, or Ctrl+D): `read` returns 0.
     pub eof: bool,
+    /// The program's own window, once it asked for one.
+    pub gfx: Option<Gfx>,
 }
+
+/// A user program's window: what it asked for and its latest frame.
+pub struct Gfx {
+    pub w: usize,
+    pub h: usize,
+    pub title: String,
+    /// 0x00RRGGBB, `w * h` of them.
+    pub pixels: Vec<u32>,
+    /// The window manager has opened the window.
+    pub opened: bool,
+    /// `pixels` changed since the window manager last copied them.
+    pub fresh: bool,
+}
+
+/// Largest window a program may ask for (its frame lives on the kernel heap).
+pub const GFX_MAX: (usize, usize) = (1024, 768);
 
 impl Task {
     fn kstack_top(&self) -> u64 {
@@ -130,6 +148,7 @@ pub fn init() {
             args: String::new(),
             pipe_to: None,
             eof: false,
+            gfx: None,
         });
     });
 }
@@ -272,6 +291,47 @@ impl Scheduler {
                     (n as u64, false)
                 }
             }
+            11 => {
+                // window(w, h, title, title_len): ask for a window of w x h pixels.
+                let title = t.user_bytes(c, d.min(48)).and_then(|b| core::str::from_utf8(b).ok()).map(String::from);
+                let (w, h) = (a as usize, b as usize);
+                match title {
+                    Some(title) if t.gfx.is_none() && (16..=GFX_MAX.0).contains(&w) && (16..=GFX_MAX.1).contains(&h) => {
+                        t.gfx = Some(Gfx { w, h, title, pixels: alloc::vec![0; w * h], opened: false, fresh: true });
+                        (0, false)
+                    }
+                    _ => (u64::MAX, false),
+                }
+            }
+            12 => {
+                // present(pixels, count): show a new frame (count must be w * h).
+                match t.gfx.as_ref().map(|g| g.w * g.h) {
+                    Some(n) if b as usize == n && t.user_range_ok(a, b * 4) => {
+                        // SAFETY: [a, a + 4n) is this task's mapped user memory (checked
+                        // above) and its address space is the live CR3; u32 reads of
+                        // unaligned user pointers go through read_unaligned.
+                        let src = a as *const u32;
+                        let g = t.gfx.as_mut().expect("checked");
+                        for (i, p) in g.pixels.iter_mut().enumerate() {
+                            *p = unsafe { src.add(i).read_unaligned() } & 0xff_ffff;
+                        }
+                        g.fresh = true;
+                        (0, false)
+                    }
+                    _ => (u64::MAX, false),
+                }
+            }
+            13 => {
+                // poll(buf, len): like read, but returns 0 at once when nothing is queued.
+                if !t.user_range_ok(a, b) {
+                    (u64::MAX, false)
+                } else {
+                    let n = (b as usize).min(t.input.len());
+                    let bytes: Vec<u8> = t.input.drain(..n).collect();
+                    t.copy_out(a, b, &bytes);
+                    (n as u64, false)
+                }
+            }
             _ => (u64::MAX, false),
         };
         frame.rax = ret;
@@ -333,6 +393,7 @@ pub fn spawn(name: &'static str, elf: &[u8], owner: usize, args: &str) -> Result
             args: String::from(args),
             pipe_to: None,
             eof: false,
+            gfx: None,
         });
         pid
     }))
@@ -379,6 +440,20 @@ fn pump(tasks: &mut [Task]) {
             tasks[i].pipe_to = None;
         }
     }
+}
+
+/// Lets task 0 open windows and copy frames: calls `f` for every live task
+/// that has asked for a window. Runs with interrupts off: keep `f` short.
+pub fn gfx_poll(mut f: impl FnMut(u64, usize, &mut Gfx)) {
+    SCHED.with(|s| {
+        for t in s.tasks.iter_mut().skip(1) {
+            if !matches!(t.state, State::Exited(_))
+                && let Some(g) = t.gfx.as_mut()
+            {
+                f(t.pid, t.owner, g);
+            }
+        }
+    });
 }
 
 /// Marks `pid` exited (from task 0: the task is not running right now).

@@ -9,7 +9,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::apps::{Action, App};
+use crate::apps::{Action, App, UserWindow};
 use crate::arch;
 use crate::desktop::{Desktop, Facts, APPS};
 use crate::font::UI;
@@ -284,6 +284,9 @@ impl Wm {
         for pid in task::pids_owned_by(id) {
             task::kill(pid, "");
         }
+        if let App::User(u) = &win.app {
+            task::kill(u.pid, "");
+        }
         self.mark(footprint(win.rect));
         if let Some(top) = self.windows.last_mut() {
             top.stale = true;
@@ -483,6 +486,33 @@ impl Wm {
                 w.app.exited(r.pid, r.code);
                 w.stale = true;
             }
+            // A program's own window closes with it.
+            if let Some(w) = self.windows.iter().find(|w| matches!(&w.app, App::User(u) if u.pid == r.pid)) {
+                self.close(w.id);
+            }
+        }
+        self.poll_gfx();
+    }
+
+    /// Opens windows user programs asked for and copies their new frames.
+    fn poll_gfx(&mut self) {
+        let mut opens = Vec::new();
+        let windows = &mut self.windows;
+        task::gfx_poll(|pid, _owner, g| {
+            if !g.opened {
+                g.opened = true;
+                opens.push(UserWindow::new(pid, g.w, g.h, &g.title));
+            } else if g.fresh
+                && let Some(win) = windows.iter_mut().find(|w| matches!(&w.app, App::User(u) if u.pid == pid))
+                && let App::User(u) = &mut win.app
+            {
+                u.pixels.copy_from_slice(&g.pixels);
+                g.fresh = false;
+                win.stale = true;
+            }
+        });
+        for u in opens {
+            self.open_app(App::User(u)); // its first frame is copied on the next poll
         }
     }
 
