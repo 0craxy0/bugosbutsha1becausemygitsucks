@@ -43,7 +43,8 @@ built-in apps.
 - **Programs** (`user/src/bin`): `hello [NAME]`, `ask`, `countdown`,
   `primes` (runs until Ctrl+C, to show preemption), `crash` (shows memory
   protection), `yes` (floods output; Ctrl+C still works) `wc [FILE...]` and
-  `grep TEXT [FILE...]` (both read their input when given no files).
+  `grep TEXT [FILE...]` (both read their input when given no files) and
+  `calc EXPR` (integer calculator; reads expressions line by line without one).
 
 **Not verified yet:** this kernel in VirtualBox or on real hardware (the
 previous, firmware-only desktop did boot in VirtualBox).

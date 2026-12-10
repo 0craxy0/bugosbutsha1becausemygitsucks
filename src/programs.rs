@@ -13,7 +13,7 @@ macro_rules! program {
     };
 }
 
-pub static PROGRAMS: [Program; 8] = [
+pub static PROGRAMS: [Program; 9] = [
     program!("hello", "says hello from user space"),
     program!("primes", "counts primes until Ctrl+C (CPU-heavy)"),
     program!("ask", "asks your name"),
@@ -22,6 +22,7 @@ pub static PROGRAMS: [Program; 8] = [
     program!("yes", "prints lines as fast as it can until Ctrl+C"),
     program!("wc", "counts lines, words and bytes: wc [FILE...]"),
     program!("grep", "prints lines containing a text: grep TEXT [FILE...]"),
+    program!("calc", "integer calculator: calc 2+3*4, or one per line"),
 ];
 
 pub fn find(name: &str) -> Option<&'static Program> {
