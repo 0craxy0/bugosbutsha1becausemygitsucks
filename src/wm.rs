@@ -184,7 +184,7 @@ fn leak_pixels(n: usize) -> Option<&'static mut [u32]> {
 }
 
 impl Wm {
-    pub fn new(fb: Framebuffer, memory_mib: u64, mouse: bool) -> Self {
+    pub fn new(fb: Framebuffer, memory_mib: u64, mouse: bool, wheel: bool) -> Self {
         let (w, h) = (fb.width, fb.height);
         let mut desktop = Desktop::new(w, h, leak_pixels).expect("out of memory for the desktop");
         desktop.paint(&Facts { memory_mib }, rtc::now().map(|t| t.clock));
@@ -208,7 +208,7 @@ impl Wm {
             hover: None,
             drag: None,
             keyboard: Keyboard::default(),
-            mouse: Mouse::default(),
+            mouse: Mouse::new(wheel),
             last_second: 0,
             reaped: Vec::new(),
         };
@@ -395,10 +395,22 @@ impl Wm {
                 self.drag = None;
             }
             self.left_down = ev.left;
+            if ev.wheel != 0 {
+                self.on_wheel(ev.wheel);
+            }
         }
         if moved && let Some((id, gx, gy)) = self.drag {
             self.move_window(id, self.cursor.0 - gx, self.cursor.1 - gy);
         }
+    }
+
+    /// The wheel scrolls the window under the cursor, focused or not.
+    fn on_wheel(&mut self, clicks: i32) {
+        let (x, y) = self.cursor;
+        let Some(win) = self.windows.iter_mut().rev().find(|w| contains(w.rect, x, y)) else { return };
+        let id = win.id;
+        let action = win.app.wheel(clicks);
+        self.apply(id, action);
     }
 
     fn update_hover(&mut self) {

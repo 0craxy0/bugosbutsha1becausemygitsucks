@@ -113,15 +113,23 @@ pub struct MouseEvent {
     pub dy: i32,
     pub left: bool,
     pub right: bool,
+    /// Wheel clicks; positive is towards the user (scroll down).
+    pub wheel: i32,
 }
 
 #[derive(Default)]
 pub struct Mouse {
-    packet: [u8; 3],
+    packet: [u8; 4],
     len: usize,
+    /// IntelliMouse mode: packets have a fourth byte for the wheel.
+    wheel: bool,
 }
 
 impl Mouse {
+    pub fn new(wheel: bool) -> Self {
+        Self { wheel, ..Default::default() }
+    }
+
     /// Feeds one byte from the aux port; returns a decoded packet when complete.
     pub fn feed(&mut self, byte: u8) -> Option<MouseEvent> {
         // Byte 0 always has bit 3 set; resynchronise if a byte was lost.
@@ -130,17 +138,18 @@ impl Mouse {
         }
         self.packet[self.len] = byte;
         self.len += 1;
-        if self.len < 3 {
+        if self.len < 3 + self.wheel as usize {
             return None;
         }
         self.len = 0;
-        let [b0, b1, b2] = self.packet;
+        let [b0, b1, b2, b3] = self.packet;
         if b0 & 0xc0 != 0 {
             return None; // overflow: the deltas are meaningless
         }
         let dx = b1 as i32 - ((b0 as i32) << 4 & 0x100);
         let dy = b2 as i32 - ((b0 as i32) << 3 & 0x100);
-        Some(MouseEvent { dx, dy: -dy, left: b0 & 1 != 0, right: b0 & 2 != 0 })
+        let wheel = if self.wheel { ((b3 << 4) as i8 >> 4) as i32 } else { 0 };
+        Some(MouseEvent { dx, dy: -dy, left: b0 & 1 != 0, right: b0 & 2 != 0, wheel })
     }
 }
 
@@ -175,6 +184,13 @@ mod tests {
         let mut m = Mouse::default();
         // A stray byte without bit 3 is skipped, then dx=-1, dy=+2 (up), left button.
         let out: Vec<_> = [0x00, 0x19, 0xff, 0x02].iter().filter_map(|&b| m.feed(b)).collect();
-        assert_eq!(out, [MouseEvent { dx: -1, dy: -2, left: true, right: false }]);
+        assert_eq!(out, [MouseEvent { dx: -1, dy: -2, left: true, right: false, wheel: 0 }]);
+    }
+
+    #[test]
+    fn wheel_packets_have_four_bytes() {
+        let mut m = Mouse::new(true);
+        let out: Vec<_> = [0x08, 0, 0, 0x0f, 0x08, 0, 0, 0x01].iter().filter_map(|&b| m.feed(b)).collect();
+        assert_eq!(out.iter().map(|e| e.wheel).collect::<Vec<_>>(), [-1, 1]);
     }
 }

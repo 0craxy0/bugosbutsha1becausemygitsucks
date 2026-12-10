@@ -86,11 +86,12 @@ fn mouse_command(b: u8) -> bool {
 }
 
 /// Enables both ports with interrupts and scancode translation, and turns
-/// on mouse reporting. Call with interrupts disabled. Returns whether a mouse answered.
-pub fn init() -> bool {
+/// on mouse reporting. Call with interrupts disabled. Returns whether a
+/// mouse answered, and whether it has a wheel (4-byte IntelliMouse packets).
+pub fn init() -> (bool, bool) {
     // SAFETY: status read. 0xFF means nothing answers at 0x64: no i8042.
     if unsafe { inb(STATUS) } == 0xff {
-        return false;
+        return (false, false);
     }
     command(0xad); // disable keyboard port
     command(0xa7); // disable mouse port
@@ -102,9 +103,15 @@ pub fn init() -> bool {
     write_data((config | 0x03 | 0x40) & !0x30);
     command(0xae);
     command(0xa8);
-    let mouse = mouse_command(0xf6) && mouse_command(0xf4);
+    let defaults = mouse_command(0xf6);
+    // IntelliMouse handshake: sample rates 200, 100, 80, then the ID reads 3.
+    let wheel = defaults
+        && [200, 100, 80].iter().all(|&rate| mouse_command(0xf3) && mouse_command(rate))
+        && mouse_command(0xf2)
+        && wait_read() == Some(3);
+    let mouse = defaults && mouse_command(0xf4);
     flush();
-    mouse
+    (mouse, mouse && wheel)
 }
 
 /// Drops pending bytes (bounded, in case the controller misbehaves).

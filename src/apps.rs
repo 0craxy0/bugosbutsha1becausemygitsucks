@@ -69,6 +69,17 @@ impl App {
         }
     }
 
+    /// Mouse wheel; positive scrolls down (towards newer text).
+    pub fn wheel(&mut self, clicks: i32) -> Action {
+        match self {
+            App::Terminal(t) => {
+                t.scroll = (t.scroll as i32 - clicks * 3).max(0) as usize;
+                Action::Redraw
+            }
+            _ => Action::None,
+        }
+    }
+
     pub fn click(&mut self, _x: i32, _y: i32) -> Action {
         Action::None
     }
@@ -376,13 +387,13 @@ impl Terminal {
         match cmd {
             "" => {}
             "help" => out.push_str(
-                "help\tthis list (Up/Down recall earlier commands)\nclear\tclear the screen (Ctrl+L)\necho TEXT\tprint TEXT\n\
+                "help\tthis list (Up/Down recall commands, PageUp or wheel scrolls)\nclear\tclear the screen (Ctrl+L)\necho TEXT\tprint TEXT; add > FILE to write a file, >> FILE to append\n\
                  date\tdate and time\nuptime\ttime since boot\nmem\tmemory use\nps\tprocesses\n\
-                 programs\tprograms you can run\nrun NAME\tstart a program (or just type NAME)\n\
+                 programs\tprograms you can run\nrun NAME\tstart a program (or just type NAME ARGS)\n\
                  kill PID\tstop a process (Ctrl+C stops the one running here)\n\
                  open APP\topen terminal, notes or monitor (also F1-F3)\n\
                  ls\tfiles on the RAM disk\ncat FILE\tprint a file\nrm FILE\tdelete a file\n\
-                 echo TEXT > FILE\twrite a file (>> appends)\nnotes FILE\tedit a file in Notes\n\
+                 notes FILE\tedit a file in Notes\n\
                  reboot, shutdown\n",
             ),
             "clear" => {

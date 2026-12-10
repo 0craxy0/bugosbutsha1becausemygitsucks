@@ -67,12 +67,12 @@ pub fn start(info: BootInfo) -> ! {
 }
 
 extern "sysv64" fn kernel_main(info: &'static BootInfo) -> ! {
-    let mouse = ps2::init();
-    kprintln!("ps/2: mouse {}", if mouse { "found" } else { "not found" });
+    let (mouse, wheel) = ps2::init();
+    kprintln!("ps/2: mouse {}", if wheel { "found (wheel)" } else if mouse { "found" } else { "not found" });
     task::init();
     crate::fs::init();
     let memory_mib = mem::frame_usage().1 / 256 + (info.heap_bytes >> 20) as u64;
-    let mut wm = wm::Wm::new(info.framebuffer, memory_mib, mouse);
+    let mut wm = wm::Wm::new(info.framebuffer, memory_mib, mouse, wheel);
     arch::init_local_apic();
     arch::init_pic_and_timer();
     ps2::drain();

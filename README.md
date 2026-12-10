@@ -32,7 +32,7 @@ built-in apps.
     `date`, `uptime`, `mem`, `ps`, `programs`, `run NAME ARGS` (or just `NAME ARGS`),
     `kill PID`, `open APP`, `ls`, `cat`, `rm`, `notes FILE`, `reboot`,
     `shutdown`. Ctrl+C stops the running program, Up/Down recall commands,
-    PageUp/PageDown scroll back.
+    PageUp/PageDown or the mouse wheel scroll back.
   - **Notes**: a text editor for RAM-disk files (arrows, Home/End, Delete;
     Ctrl+S saves). F2 opens `notes.txt`.
   - **System monitor**: uptime, memory, CPU use per process.
