@@ -53,7 +53,7 @@ SMP, sound, files that survive a reboot.
 
 Keys: **F1** Terminal, **F2** Notes, **F3** System monitor, **Alt+Tab** cycles
 windows, **Alt+F4** closes the focused window. Click the launcher entries, drag windows by their title
-bar, click **x** to close.
+bar, resize them from the bottom-right corner, click **x** to close.
 
 ## Design
 

@@ -21,6 +21,10 @@ use crate::uefi::Framebuffer;
 use crate::{kernel, rtc};
 
 pub const TITLE_H: i32 = 36;
+/// Corner area that resizes a window, and the smallest window size.
+const GRIP: i32 = 18;
+const MIN_W: i32 = 320;
+const MIN_H: i32 = 200;
 const MAX_WINDOWS: usize = 12;
 const RADIUS: i32 = 14;
 const SHADOW: i32 = 18;
@@ -147,6 +151,13 @@ impl Window {
         gfx::fill(&mut c, RRect::new(Rect::new(wi - 1, 1, 1, hi - 1), 0), WHITE, WHITE, 36);
         gfx::fill(&mut c, RRect::new(Rect::new(0, hi - 1, wi, 1), 0), WHITE, WHITE, 24);
         self.app.draw(&mut c, Rect::new(0, TITLE_H, wi, hi - TITLE_H), focused);
+        // Resize grip: three short diagonal strokes in the bottom-right corner.
+        for k in 1..=3 {
+            let d = 4 * k;
+            for i in 0..d - 1 {
+                gfx::fill(&mut c, RRect::new(Rect::new(wi - 8 - i, hi - 8 - (d - 2 - i), 1, 1), 0), WHITE, WHITE, 70);
+            }
+        }
         self.stale = false;
     }
 }
@@ -171,8 +182,10 @@ pub struct Wm {
     left_down: bool,
     /// Launcher entry under the cursor (highlighted).
     hover: Option<usize>,
-    /// Window being dragged and the grab offset inside it.
+    /// Window being dragged and the grab offset inside it (or, when
+    /// `resizing`, from the cursor to the window's bottom-right corner).
     drag: Option<(usize, i32, i32)>,
+    resizing: bool,
     keyboard: Keyboard,
     mouse: Mouse,
     last_second: u64,
@@ -207,6 +220,7 @@ impl Wm {
             left_down: false,
             hover: None,
             drag: None,
+            resizing: false,
             keyboard: Keyboard::default(),
             mouse: Mouse::new(wheel),
             last_second: 0,
@@ -284,6 +298,24 @@ impl Wm {
         let mut win = self.windows.remove(i);
         win.stale = true;
         self.windows.push(win);
+    }
+
+    /// Moves the bottom-right corner of window `id` to (`right`, `bottom`).
+    fn resize_window(&mut self, id: usize, right: i32, bottom: i32) {
+        let (sw, sh) = (self.w as i32, self.h as i32);
+        let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else { return };
+        let w = (right - win.rect.x).clamp(MIN_W, sw);
+        let h = (bottom - win.rect.y).clamp(MIN_H, sh);
+        if (w, h) == (win.rect.w, win.rect.h) {
+            return;
+        }
+        let old = win.rect;
+        win.rect.w = w;
+        win.rect.h = h;
+        win.stale = true;
+        let new = win.rect;
+        self.mark(footprint(old));
+        self.mark(footprint(new));
     }
 
     fn move_window(&mut self, id: usize, x: i32, y: i32) {
@@ -364,6 +396,10 @@ impl Wm {
             self.raise(i);
             if y < rect.y + TITLE_H {
                 self.drag = Some((id, x - rect.x, y - rect.y));
+                self.resizing = false;
+            } else if x >= rect.x + rect.w - GRIP && y >= rect.y + rect.h - GRIP {
+                self.drag = Some((id, rect.x + rect.w - x, rect.y + rect.h - y));
+                self.resizing = true;
             } else {
                 let win = self.windows.last_mut().expect("just raised");
                 let action = win.app.click(x - rect.x, y - rect.y - TITLE_H);
@@ -400,7 +436,11 @@ impl Wm {
             }
         }
         if moved && let Some((id, gx, gy)) = self.drag {
-            self.move_window(id, self.cursor.0 - gx, self.cursor.1 - gy);
+            if self.resizing {
+                self.resize_window(id, self.cursor.0 + gx, self.cursor.1 + gy);
+            } else {
+                self.move_window(id, self.cursor.0 - gx, self.cursor.1 - gy);
+            }
         }
     }
 

@@ -78,7 +78,7 @@ Keep the owner's rules above; they are permanent.
   (wheel via IntelliMouse), RTC, serial log, ACPI S5 shutdown (pc + q35), reboot,
   scheduler + ring-3 ELF programs + int 0x80 syscalls 0-10 (2 = old read_key, removed; incl. args, read/write
   file, blocking read), pipes `a | b` (SIGPIPE-style 141, Ctrl+D = EOF),
-  `> FILE`/`>> FILE` for builtins and programs, cooked terminal input, RAM disk, WM with frosted windows (drag/focus/close, Alt+Tab, Alt+F4),
+  `> FILE`/`>> FILE` for builtins and programs, cooked terminal input, RAM disk, WM with frosted windows (drag/resize/focus/close, Alt+Tab, Alt+F4),
   launcher clicks + hover, Terminal (history, scrollback, wheel), Notes editor,
   System monitor with CPU %, Ctrl+C, segfault isolation. Programs: hello, ask,
   countdown, primes, crash, yes, wc, grep. `cargo clippy --release` clean;
@@ -91,8 +91,10 @@ Keep the owner's rules above; they are permanent.
   overflow = silent corruption); CR0.EM/CR4.OSFXSR left as firmware set them;
   `arch::power_off` fallback pokes emulator ports on real hardware.
 - Not done: disk drivers / persistent files (writing to a real disk needs the
-  owner's go-ahead), USB, SMP, networking, window resize, pipes.
-- QEMU monitor `mouse_move 0 0 N`: N>0 is wheel UP (scroll back).
+  owner's go-ahead), USB, SMP, networking.
+- QEMU monitor `mouse_move 0 0 N`: N>0 is wheel UP (scroll back). Moves of
+  <=200 px map 1:1; huge moves (-3000) queue a leftover that eats later moves.
+  Batch monitor commands in one nc session (one nc per key costs ~1 s).
 
 ### Hard-won facts (don't rediscover these)
 - VirtualBox "Other/Unknown" is 32-bit -> 32-bit UEFI can't run BOOTX64.EFI. Use
