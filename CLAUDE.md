@@ -74,33 +74,31 @@ Keep the owner's rules above; they are permanent.
   windows/apps, processes), then "don't stop, find more work, don't ask me".
 
 ### State (0.3.0, verified in QEMU 8 + OVMF, TCG, 1920x1200 and 800x600)
-- Done and booted: ExitBootServices, kernel core, paging, heap, PS/2 kbd+mouse
-  (wheel via IntelliMouse), RTC, serial log, ACPI S5 shutdown (pc + q35), reboot,
-  scheduler + ring-3 ELF programs + int 0x80 syscalls 0-13 (2 = old read_key, removed; 11-13 =
-  window/present/poll for programs' own windows, App::User in apps.rs; incl. args, read/write
-  file, blocking read), pipes `a | b` (SIGPIPE-style 141, Ctrl+D = EOF),
-  `> FILE`/`>> FILE` for builtins and programs, cooked terminal input, background jobs (`&`, Terminal::jobs), RAM disk, WM with frosted windows (drag/resize/focus/close, Alt+Tab, Alt+F4),
-  launcher clicks + hover, Terminal (history, scrollback, wheel), Notes editor,
-  System monitor with CPU %, Ctrl+C, segfault isolation. Programs: hello, ask,
-  countdown, primes, crash, yes, wc, grep, calc, life, eel, paint (the last
-  three are also launcher entries F4-F6, spawned with owner usize::MAX). Window input
-  (keys, 5-byte pointer records) has its own queue (`Gfx::events`, read by poll);
-  `read` stays the terminal's. `cargo clippy --release` clean;
-  `cd tools/preview && cargo test`: 14 pass.
+- Kernel: ExitBootServices, paging, frame + heap allocators, PS/2 keyboard and
+  mouse (wheel via IntelliMouse), RTC, COM1 log, ACPI S5 shutdown (pc + q35),
+  reboot, IOAPIC inputs masked (MADT), preemptive scheduler, ring-3 ELF programs.
+- Syscalls (int 0x80, rax = number; rdi, rsi, rdx, r10): 0 exit, 1 write,
+  (2 old read_key, removed), 3 yield, 4 sleep, 5 uptime, 6 pid, 7 args,
+  8 read_file, 9 write_file, 10 read (blocking; 0 = EOF), 11 window,
+  12 present, 13 poll (the window's own event queue `Gfx::events`: keys and
+  5-byte pointer records; user lib `Events` decodes them).
+- Shell (apps.rs Terminal): cooked input, history, scrollback + wheel, Tab
+  completion, pipes `a | b` (SIGPIPE-style 141, Ctrl+D = EOF; a builtin may feed
+  the first program), `> FILE` / `>> FILE`, background jobs `&`.
+- Apps: Terminal, Notes (click, wheel, word wrap), System monitor; windows drag,
+  resize, Alt+Tab, Alt+F4. User windows: App::User. Launcher F1-F6 (F4-F6 spawn
+  paint, eel, life with owner usize::MAX: their text output is dropped).
+- Programs: hello, ask, countdown, primes, crash, yes, wc, grep, calc, life,
+  eel, paint. `cargo clippy --release` clean (also `cd user && cargo clippy
+  --release`); `cd tools/preview && cargo test`: 14 pass.
 - **Not verified in VirtualBox** with the new kernel. Risks there: PS/2 mouse
   needs `--mouse ps2`; NEM is slow (old desktop paint took ~1.3 s), the compositor
-  copies whole windows on every move; VMSVGA framebuffer format should be BGR.
-- Open review items: IOAPIC inputs are masked at boot (MADT), but a stray
-  LAPIC vector still gets no EOI; no guard pages or IST stacks (kernel stack
-  overflow = silent corruption); CR0.EM/CR4.OSFXSR left as firmware set them;
-  `arch::power_off` fallback pokes emulator ports on real hardware.
+  re-renders a whole window per user frame; VMSVGA framebuffer format should be BGR.
+- Open review items: a stray LAPIC vector gets no EOI; no guard pages or IST
+  stacks (kernel stack overflow = silent corruption); CR0.EM/CR4.OSFXSR left as
+  firmware set them; `arch::power_off` fallback pokes emulator ports.
 - Not done: disk drivers / persistent files (writing to a real disk needs the
   owner's go-ahead), USB, SMP, networking.
-- Batched `mouse_move` over 255 px is clamped per PS/2 packet; the rest arrives
-  late, so pause between big moves before a `mouse_button`.
-- QEMU monitor `mouse_move 0 0 N`: N>0 is wheel UP (scroll back). Moves of
-  <=200 px map 1:1; huge moves (-3000) queue a leftover that eats later moves.
-  Batch monitor commands in one nc session (one nc per key costs ~1 s).
 
 ### Hard-won facts (don't rediscover these)
 - VirtualBox "Other/Unknown" is 32-bit -> 32-bit UEFI can't run BOOTX64.EFI. Use
@@ -127,4 +125,9 @@ Keep the owner's rules above; they are permanent.
   then drive it with `echo "sendkey p" | nc -q 1 127.0.0.1 45454`, `mouse_move dx dy`,
   `mouse_button 1/0`, and `screendump x.ppm` (convert with Pillow). Boot to desktop
   takes ~15 s under TCG. The serial log shows boot steps and process exits.
+- Batch monitor commands in one nc session (one nc per key costs ~1 s). Moves of
+  <=200 px map 1:1; a batched move over 255 px is clamped per PS/2 packet and the
+  rest arrives late, so pause between big moves before a `mouse_button`; huge
+  moves (-3000) queue a leftover that eats later moves. `mouse_move 0 0 N`:
+  N>0 is wheel UP (scroll back).
 <!-- HANDOFF-END -->
