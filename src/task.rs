@@ -184,7 +184,10 @@ impl Scheduler {
                 if !t.user_range_ok(a, b) {
                     (u64::MAX, false)
                 } else if t.output.len() >= OUT_CAP {
-                    (0, true) // the terminal has not caught up: let it run
+                    // The terminal has not caught up: block by rewinding to the
+                    // 2-byte `int 0x80`, so the call runs again once rescheduled.
+                    frame.rip -= 2;
+                    return true;
                 } else {
                     let n = (b as usize).min(OUT_CAP - t.output.len());
                     // SAFETY: [a, a+n) lies in this task's mapped user memory

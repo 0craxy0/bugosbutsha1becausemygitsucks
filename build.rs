@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 /// Programs embedded in the kernel. Keep in sync with `src/programs.rs`.
-const PROGRAMS: [&str; 5] = ["hello", "primes", "ask", "countdown", "crash"];
+const PROGRAMS: [&str; 6] = ["hello", "primes", "ask", "countdown", "crash", "yes"];
 
 fn main() {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());

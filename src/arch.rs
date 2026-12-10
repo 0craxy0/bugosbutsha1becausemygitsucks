@@ -339,7 +339,14 @@ global_asm!(
     .endr
     isr_syscall_entry:
     .quad isr_128
+    isr_ignore_entry:
+    .quad isr_ignore
     .text
+
+    // Vectors nothing should raise (stray LAPIC or spurious interrupts):
+    // return at once, without EOI, instead of faulting on a missing entry.
+    isr_ignore:
+        iretq
     "#,
     dispatch = sym crate::kernel::interrupt_dispatch,
 );
@@ -347,6 +354,7 @@ global_asm!(
 unsafe extern "C" {
     static isr_table: [u64; 48];
     static isr_syscall_entry: u64;
+    static isr_ignore_entry: u64;
 }
 
 #[repr(C)]
@@ -384,7 +392,11 @@ static IDT: Global<[IdtEntry; 256]> = Global::new([IdtEntry::MISSING; 256]);
 fn load_idt() {
     IDT.with(|idt| {
         // SAFETY: the table is defined in the asm above with 48 entries.
-        let (table, syscall) = unsafe { (&*core::ptr::addr_of!(isr_table), isr_syscall_entry) };
+        let (table, syscall, ignore) =
+            unsafe { (&*core::ptr::addr_of!(isr_table), isr_syscall_entry, isr_ignore_entry) };
+        for entry in idt.iter_mut() {
+            *entry = IdtEntry::gate(ignore, 0);
+        }
         for (entry, &handler) in idt.iter_mut().zip(table.iter()) {
             *entry = IdtEntry::gate(handler, 0);
         }
@@ -399,6 +411,35 @@ fn load_idt() {
 pub fn init_cpu() {
     load_gdt();
     load_idt();
+}
+
+// ---------------------------------------------------------------- local APIC
+
+fn rdmsr(msr: u32) -> u64 {
+    let (lo, hi): (u32, u32);
+    // SAFETY: reads an architectural MSR that exists on every x86_64 CPU (IA32_APIC_BASE).
+    unsafe { asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags)) };
+    (hi as u64) << 32 | lo as u64
+}
+
+/// Puts the local APIC (if firmware enabled it) in "virtual wire" mode, so
+/// 8259 interrupts reach the CPU through LINT0, and masks its timer: BarOS
+/// uses the PIT, and a firmware-armed LAPIC timer would raise stray vectors.
+pub fn init_local_apic() {
+    let base = rdmsr(0x1b);
+    if base & (1 << 11) == 0 {
+        return; // APIC disabled: the 8259 is wired to the CPU directly
+    }
+    let mmio = base & 0x000f_ffff_ffff_f000;
+    // SAFETY: the LAPIC registers are 32-bit MMIO at `mmio` (identity mapped,
+    // uncached by the firmware's MTRRs); these writes only change delivery modes.
+    unsafe {
+        let reg = |offset: u64| (mmio + offset) as *mut u32;
+        reg(0xf0).write_volatile(reg(0xf0).read_volatile() | 0x1ff); // enable, spurious vector 0xFF
+        reg(0x320).write_volatile(1 << 16); // timer: masked
+        reg(0x350).write_volatile(0x700); // LINT0: ExtINT (the 8259)
+        reg(0x360).write_volatile(0x400); // LINT1: NMI
+    }
 }
 
 // ---------------------------------------------------------------- PIC + PIT

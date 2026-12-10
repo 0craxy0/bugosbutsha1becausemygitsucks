@@ -63,6 +63,7 @@ extern "sysv64" fn kernel_main(info: &'static BootInfo) -> ! {
     task::init();
     let memory_mib = mem::frame_usage().1 / 256 + (info.heap_bytes >> 20) as u64;
     let mut wm = wm::Wm::new(info.framebuffer, memory_mib, mouse);
+    arch::init_local_apic();
     arch::init_pic_and_timer();
     kprintln!("desktop up; interrupts on");
     arch::enable_interrupts();
