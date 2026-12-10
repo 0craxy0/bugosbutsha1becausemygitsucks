@@ -121,6 +121,42 @@ pub fn init(rsdp: u64) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Masks every input of every IOAPIC listed in the MADT. BarOS takes its
+/// interrupts from the 8259 through the local APIC (virtual wire), so a
+/// redirection entry the firmware left enabled could only deliver stray
+/// vectors. Returns how many IOAPICs were masked.
+pub fn mask_ioapics(rsdp: u64) -> usize {
+    let Ok(madt) = find_table(rsdp, b"APIC") else { return 0 };
+    let mut count = 0;
+    let mut i = 44; // header (36) + local APIC address + flags
+    while let (Some(&kind), Some(&len)) = (madt.get(i), madt.get(i + 1)) {
+        if len < 2 {
+            break;
+        }
+        if kind == 1
+            && let Some(addr) = u32_at(madt, i + 4)
+            && phys(addr, 0x20).is_some()
+        {
+            // SAFETY: IOAPIC registers per the MADT, identity mapped (checked);
+            // IOREGSEL at +0, IOWIN at +0x10. Setting bit 16 only masks an input.
+            unsafe {
+                let sel = addr as *mut u32;
+                let win = (addr + 0x10) as *mut u32;
+                sel.write_volatile(1);
+                let max = (win.read_volatile() >> 16) & 0xff;
+                for n in 0..=max.min(239) {
+                    sel.write_volatile(0x10 + 2 * n);
+                    let low = win.read_volatile();
+                    win.write_volatile(low | 1 << 16);
+                }
+            }
+            count += 1;
+        }
+        i += len as usize;
+    }
+    count
+}
+
 /// Enters ACPI S5 (soft off). Falls back to the emulator ports if ACPI
 /// was not found or the machine is still running afterwards.
 pub fn power_off() -> ! {

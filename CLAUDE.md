@@ -86,8 +86,8 @@ Keep the owner's rules above; they are permanent.
 - **Not verified in VirtualBox** with the new kernel. Risks there: PS/2 mouse
   needs `--mouse ps2`; NEM is slow (old desktop paint took ~1.3 s), the compositor
   copies whole windows on every move; VMSVGA framebuffer format should be BGR.
-- Open review items: stray non-PIC vectors get no EOI and the IOAPIC is not
-  masked (only LAPIC virtual-wire); no guard pages or IST stacks (kernel stack
+- Open review items: IOAPIC inputs are masked at boot (MADT), but a stray
+  LAPIC vector still gets no EOI; no guard pages or IST stacks (kernel stack
   overflow = silent corruption); CR0.EM/CR4.OSFXSR left as firmware set them;
   `arch::power_off` fallback pokes emulator ports on real hardware.
 - Not done: disk drivers / persistent files (writing to a real disk needs the

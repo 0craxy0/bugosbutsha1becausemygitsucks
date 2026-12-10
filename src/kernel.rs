@@ -44,6 +44,9 @@ pub fn start(info: BootInfo) -> ! {
         Some(Err(e)) => kprintln!("acpi: {e}; shutdown will use emulator ports"),
         None => kprintln!("acpi: no RSDP from firmware"),
     }
+    if let Some(rsdp) = info.rsdp {
+        kprintln!("acpi: masked {} IOAPIC(s)", crate::acpi::mask_ioapics(rsdp));
+    }
     let (used, total) = mem::frame_usage();
     kprintln!("memory: {} MiB in frames ({} used), heap {} MiB", total / 256, used, info.heap_bytes >> 20);
 
