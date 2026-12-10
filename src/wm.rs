@@ -168,6 +168,8 @@ pub struct Wm {
     cursor_buf: Vec<u32>,
     show_cursor: bool,
     left_down: bool,
+    /// Launcher entry under the cursor (highlighted).
+    hover: Option<usize>,
     /// Window being dragged and the grab offset inside it.
     drag: Option<(usize, i32, i32)>,
     keyboard: Keyboard,
@@ -202,6 +204,7 @@ impl Wm {
             cursor_buf: vec![0; (CURSOR_W * CURSOR_H) as usize],
             show_cursor: mouse,
             left_down: false,
+            hover: None,
             drag: None,
             keyboard: Keyboard::default(),
             mouse: Mouse::default(),
@@ -377,6 +380,18 @@ impl Wm {
         }
     }
 
+    fn update_hover(&mut self) {
+        let (x, y) = self.cursor;
+        let covered = self.windows.iter().any(|w| contains(footprint(w.rect), x, y));
+        let hover = if covered { None } else { self.desktop.launcher_hit(x, y) };
+        if hover != self.hover {
+            for i in [self.hover, hover].into_iter().flatten() {
+                self.mark(self.desktop.launcher_rect(i));
+            }
+            self.hover = hover;
+        }
+    }
+
     // ------------------------------------------------------------ processes
 
     fn poll_tasks(&mut self) {
@@ -439,6 +454,19 @@ impl Wm {
             let s = y as usize * w + d.x as usize;
             self.frame[s..s + d.w as usize].copy_from_slice(&self.desktop.scene()[s..s + d.w as usize]);
         }
+        if let Some(i) = self.hover {
+            let hr = self.desktop.launcher_rect(i);
+            let rr = RRect::new(hr, 8);
+            if let Some(o) = intersect(hr, d) {
+                for y in o.y..o.y + o.h {
+                    for x in o.x..o.x + o.w {
+                        let a = gfx::coverage(rr.dist(x, y)) * 28 >> 8;
+                        let p = &mut self.frame[y as usize * w + x as usize];
+                        *p = gfx::mix(*p, WHITE, a);
+                    }
+                }
+            }
+        }
         for win in &self.windows {
             let r = win.rect;
             let rr = RRect::new(r, RADIUS);
@@ -496,6 +524,7 @@ impl Wm {
     }
 
     fn flush(&mut self) {
+        self.update_hover(); // windows may have opened, closed or moved under the cursor
         self.render_windows();
         let mut dirty = core::mem::take(&mut self.dirty);
         // Many small rects: one bounding box is cheaper than recomposing overlaps.

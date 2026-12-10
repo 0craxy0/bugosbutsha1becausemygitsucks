@@ -139,23 +139,31 @@ fn draw_row(c: &mut Canvas, x0: i32, y: i32, row: &[u8], alpha: u32) -> i32 {
     x0 + x
 }
 
+/// Visual rows that fit in `area`.
+fn rows_fit(area: Rect) -> usize {
+    ((area.h - 2 * PAD) / LEADING).max(1) as usize
+}
+
 /// Draws `lines` bottom-aligned in `area`: the newest text stays visible,
-/// older text scrolls off the top. Returns where the last row ended.
-fn draw_lines(c: &mut Canvas, area: Rect, lines: &[&[u8]]) -> (i32, i32) {
+/// older text scrolls off the top. `*scroll` hides that many of the newest
+/// rows (scrollback); it is clamped to what exists. Returns where the last
+/// drawn row ended.
+fn draw_lines(c: &mut Canvas, area: Rect, lines: &[&[u8]], scroll: &mut usize) -> (i32, i32) {
     let max_w = area.w - 2 * PAD;
-    let rows_fit = ((area.h - 2 * PAD) / LEADING).max(1) as usize;
-    // Collect visual rows from the end until the area is full.
+    let fit = rows_fit(area);
+    // Collect visual rows from the end until the area (plus scrollback) is full.
     let mut rows: Vec<&[u8]> = Vec::new();
     for line in lines.iter().rev() {
         let wrapped = wrap(line, max_w);
         for &(s, e) in wrapped.iter().rev() {
             rows.push(&line[s..e]);
         }
-        if rows.len() >= rows_fit {
+        if rows.len() >= fit + *scroll {
             break;
         }
     }
-    rows.truncate(rows_fit);
+    *scroll = (*scroll).min(rows.len().saturating_sub(fit));
+    let mut rows: Vec<&[u8]> = rows.into_iter().skip(*scroll).take(fit).collect();
     rows.reverse();
     let mut end = (area.x + PAD, area.y + PAD);
     for (i, row) in rows.iter().enumerate() {
@@ -172,7 +180,7 @@ fn caret(c: &mut Canvas, (x, y): (i32, i32)) {
 /// Text split at '\n', drawn with an optional caret at the end.
 fn draw_text(c: &mut Canvas, area: Rect, text: &[u8], caret_on: bool) {
     let lines: Vec<&[u8]> = text.split(|&b| b == b'\n').collect();
-    let end = draw_lines(c, area, &lines);
+    let end = draw_lines(c, area, &lines, &mut 0);
     if caret_on {
         caret(c, end);
     }
@@ -194,6 +202,10 @@ pub struct Terminal {
     /// Earlier commands, oldest first; `recall` indexes it while browsing.
     history: Vec<String>,
     recall: Option<usize>,
+    /// Rows scrolled back with PageUp (0 = following the newest output).
+    scroll: usize,
+    /// Rows in one page, from the last draw.
+    page: usize,
 }
 
 impl Terminal {
@@ -206,6 +218,8 @@ impl Terminal {
             title: String::new(),
             history: Vec::new(),
             recall: None,
+            scroll: 0,
+            page: 10,
         };
         t.lines.push(String::new());
         t.print("BarOS terminal. Type help for commands, or a program name to run it.\n");
@@ -276,13 +290,30 @@ impl Terminal {
             prompt_line = alloc::format!("{}{PROMPT}{}", self.lines.last().map_or("", |l| l.as_str()), self.input);
             *lines.last_mut().expect("never empty") = prompt_line.as_bytes();
         }
-        let end = draw_lines(c, area, &lines);
-        if focused {
+        self.page = rows_fit(area).saturating_sub(1).max(1);
+        let end = draw_lines(c, area, &lines, &mut self.scroll);
+        if focused && self.scroll == 0 {
             caret(c, end);
+        }
+        if self.scroll > 0 {
+            let hint = b"scrolled back: PageDown returns";
+            let x = area.x + area.w - PAD - gfx::text_width(&UI, hint, 0);
+            gfx::text(c, &UI, x, area.y + 6, hint, WHITE, 120, 0);
         }
     }
 
     fn key(&mut self, ev: KeyEvent) -> Action {
+        match ev.key {
+            Key::PageUp => {
+                self.scroll += self.page;
+                return Action::Redraw;
+            }
+            Key::PageDown => {
+                self.scroll = self.scroll.saturating_sub(self.page);
+                return Action::Redraw;
+            }
+            _ => self.scroll = 0,
+        }
         if let Some((pid, _)) = self.foreground {
             match ev.key {
                 Key::Char(b'c') if ev.ctrl => {
@@ -294,7 +325,7 @@ impl Terminal {
                 Key::Tab => task::send_key(pid, b'\t'),
                 _ => return Action::None,
             }
-            return Action::None; // the program echoes what it wants shown
+            return Action::Redraw; // the program echoes what it wants shown; redraw drops the scrollback hint
         }
         match ev.key {
             Key::Char(b'c') if ev.ctrl => {

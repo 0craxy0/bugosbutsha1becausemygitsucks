@@ -195,6 +195,11 @@ impl Desktop {
         }
     }
 
+    /// Screen rectangle of launcher entry `i` (for hover highlights).
+    pub fn launcher_rect(&self, i: usize) -> Rect {
+        self.launcher[i]
+    }
+
     /// Index into `APPS` of the launcher entry at (x, y), if any.
     pub fn launcher_hit(&self, x: i32, y: i32) -> Option<usize> {
         self.launcher.iter().position(|r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
@@ -302,7 +307,9 @@ impl Desktop {
                 label(&mut c, &UI, x, ly, l.as_bytes(), 240);
                 let hint = [b'F', b'1' + i as u8];
                 label(&mut c, &UI, right - gfx::text_width(&UI, &hint, 0), ly, &hint, 130);
-                self.launcher[i] = Rect::new(panel.rect.x, ly - (STATUS_LEADING - UI.height as i32) / 2, pw, STATUS_LEADING);
+                let pad = STATUS_PAD / 2;
+                let top = ly - (STATUS_LEADING - UI.height as i32) / 2;
+                self.launcher[i] = Rect::new(panel.rect.x + pad, top, pw - 2 * pad, STATUS_LEADING);
             } else {
                 label(&mut c, &UI, x, ly + 6, l.as_bytes(), 150);
             }
