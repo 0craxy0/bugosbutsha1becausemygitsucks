@@ -121,7 +121,7 @@ impl RRect {
 
     /// Signed distance from pixel (x, y)'s center to the edge, in q16
     /// (negative inside).
-    fn dist(&self, x: i32, y: i32) -> i32 {
+    pub fn dist(&self, x: i32, y: i32) -> i32 {
         let r = self.rect;
         let rad = self.radius.clamp(0, r.w.min(r.h) / 2) * 16;
         let (px, py) = (x * 16 + 8, y * 16 + 8);
@@ -138,7 +138,7 @@ impl RRect {
 
 /// Anti-aliasing coverage (0..=256) for a q16 signed distance.
 #[inline]
-fn coverage(d: i32) -> u32 {
+pub fn coverage(d: i32) -> u32 {
     ((8 - d).clamp(0, 16) * 16) as u32
 }
 
@@ -204,7 +204,7 @@ impl Backdrop<'_> {
 
     /// Bilinear sample at a full-resolution q16 position (edges clamped).
     #[inline]
-    fn sample(&self, x16: i32, y16: i32) -> u32 {
+    pub fn sample(&self, x16: i32, y16: i32) -> u32 {
         let u = self.to_grid(x16).clamp(0, (self.w as i32 - 1) * 256);
         let v = self.to_grid(y16).clamp(0, (self.h as i32 - 1) * 256);
         let (ix, iy, fx, fy) = ((u >> 8) as usize, (v >> 8) as usize, (u & 255) as u32, (v & 255) as u32);

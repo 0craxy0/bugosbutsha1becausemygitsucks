@@ -98,11 +98,6 @@ impl<T> Global<T> {
     }
 }
 
-pub fn rdtsc() -> u64 {
-    // SAFETY: no side effects.
-    unsafe { core::arch::x86_64::_rdtsc() }
-}
-
 pub fn read_cr2() -> u64 {
     let v;
     // SAFETY: reads the page-fault address register.
@@ -121,6 +116,20 @@ pub fn read_cr3() -> u64 {
 /// `pml4` must be a valid top-level page table that maps the running kernel.
 pub unsafe fn write_cr3(pml4: u64) {
     unsafe { asm!("mov cr3, {}", in(reg) pml4, options(nostack, preserves_flags)) };
+}
+
+/// Clears CR4.SMAP so the kernel can read user buffers during system calls
+/// (BarOS validates those pointers itself). A no-op if firmware left it off.
+pub fn disable_smap() {
+    // SAFETY: only clears the SMAP bit; every other CR4 bit is preserved.
+    unsafe {
+        let mut cr4: u64;
+        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+        if cr4 & 1 << 21 != 0 {
+            cr4 &= !(1 << 21);
+            asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
+        }
+    }
 }
 
 // ---------------------------------------------------------------- GDT + TSS
@@ -244,7 +253,7 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub fn from_user(&self) -> bool {
+    pub fn is_user(&self) -> bool {
         self.cs & 3 == 3
     }
 }

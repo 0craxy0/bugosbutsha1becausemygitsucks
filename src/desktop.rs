@@ -1,23 +1,22 @@
 //! The BarOS desktop: a large glass clock over moving-water caustic light,
-//! the date beneath it, and one frosted status lens. Nothing else: BarOS has
-//! no apps yet, so it shows no launcher or windows that would do nothing.
+//! the date beneath it, and one frosted lens that is also the app launcher.
+//! Windows, the cursor and input live in the kernel's window manager (wm.rs);
+//! this module only paints the scene underneath them.
 //!
 //! Buffers (allocated once in `new`, never freed):
 //! - `wallpaper`: full-resolution caustics; also the sharp view through the clock.
 //! - `frost`: quarter-size blurred wallpaper, seen through the status lens.
-//! - `scene`: wallpaper + glass; the cursor is composited only on screen.
+//! - `scene`: wallpaper + glass; the window manager composites over it.
 //! - `mask` / `height`: scratch for one glass shape at a time.
 //!
 //! Glass shapes never overlap, so sampling the wallpaper (not the scene)
-//! through each one is exact. This module never calls firmware: `main`
-//! passes in memory and facts, and only a GOP is used, for blits. That keeps
-//! it renderable on a host (see `tools/preview`).
+//! through each one is exact. This module has no kernel or firmware
+//! dependencies, which keeps it renderable on a host (see `tools/preview`).
 
 use core::fmt::Write;
 
 use crate::font::{Font, CLOCK, DATE, UI, UI_STRONG};
 use crate::gfx::{self, rgb, Backdrop, Canvas, Lens, RRect, Rect, BLACK, WHITE};
-use crate::uefi::{AbsolutePointer, GraphicsOutput, SimplePointer, Status};
 
 /// Smallest mode the layout is designed for.
 pub const MIN_W: u32 = 800;
@@ -26,17 +25,13 @@ pub const MIN_H: u32 = 600;
 pub const MAX_W: u32 = 1920;
 pub const MAX_H: u32 = 1200;
 
-/// Facts shown in the status lens, gathered by `main` from firmware.
-pub struct Facts<'a> {
-    pub watchdog_disabled: bool,
-    /// Firmware vendor, already sanitized to printable ASCII.
-    pub vendor: &'a str,
-    pub firmware_revision: u32,
-    /// Plain-language pointer status, e.g. "Pointer: tablet".
-    pub pointers: &'a str,
-    /// TSC ticks per millisecond, for the paint-time figure.
-    pub tsc_per_ms: u64,
+/// Facts shown in the launcher's footer.
+pub struct Facts {
+    pub memory_mib: u64,
 }
+
+/// Launcher entries, in order; F1.. open them too.
+pub const APPS: [&str; 3] = ["Terminal", "Notes", "System monitor"];
 
 /// Wall-clock reading from the RTC.
 #[derive(Clone, Copy, PartialEq)]
@@ -75,16 +70,6 @@ const STATUS_MAX_LINES: i32 = 5;
 const fn status_height(lines: i32) -> i32 {
     2 * STATUS_PAD + UI_STRONG.height as i32 + STATUS_TITLE_GAP + lines * STATUS_LEADING - (STATUS_LEADING - UI.height as i32)
 }
-
-/// Classic arrow cursor: 'X' outline, '.' fill, ' ' transparent.
-const CURSOR: [&[u8; 12]; 19] = [
-    b"X           ", b"XX          ", b"X.X         ", b"X..X        ", b"X...X       ",
-    b"X....X      ", b"X.....X     ", b"X......X    ", b"X.......X   ", b"X........X  ",
-    b"X.........X ", b"X......XXXXX", b"X...X..X    ", b"X..XX..X    ", b"X.X  X..X   ",
-    b"XX   X..X   ", b"X     X..X  ", b"      X..X  ", b"       XX   ",
-];
-const CURSOR_W: usize = 12;
-const CURSOR_H: usize = 19;
 
 // ---------------------------------------------------------------- layout
 
@@ -151,9 +136,9 @@ pub struct Desktop {
     mask: &'static mut [u32],
     height: &'static mut [u32],
     line: &'static mut [u32],
-    cursor_buf: &'static mut [u32],
-    cursor: Option<(i32, i32)>,
     clock: Option<Clock>,
+    /// Hit boxes of the launcher entries, in screen coordinates.
+    launcher: [Rect; APPS.len()],
 }
 
 const FROST_SCALE: usize = 4;
@@ -164,8 +149,8 @@ impl Desktop {
     pub fn new(
         w: usize,
         h: usize,
-        mut alloc: impl FnMut(usize) -> Result<&'static mut [u32], Status>,
-    ) -> Result<Self, Status> {
+        mut alloc: impl FnMut(usize) -> Option<&'static mut [u32]>,
+    ) -> Option<Self> {
         assert!(
             (MIN_W as usize..=MAX_W as usize).contains(&w) && (MIN_H as usize..=MAX_H as usize).contains(&h),
             "resolution outside the supported range"
@@ -176,7 +161,7 @@ impl Desktop {
         // status lens (capped to half the screen width in `paint_status`).
         let clock = layout.clock_region;
         let mask_len = (w * h / 2).max(clock.w as usize * clock.h as usize);
-        Ok(Self {
+        Some(Self {
             w,
             h,
             layout,
@@ -188,21 +173,35 @@ impl Desktop {
             mask: alloc(mask_len)?,
             height: alloc(mask_len)?,
             line: alloc(w.max(h))?,
-            cursor_buf: alloc(CURSOR_W * CURSOR_H)?,
-            cursor: None,
             clock: None,
+            launcher: [Rect::new(0, 0, 0, 0); APPS.len()],
         })
     }
 
-    /// The composed desktop (without cursor), row-major `w` x `h`.
-    #[allow(dead_code)] // used by tools/preview
+    /// The composed desktop (no windows, no cursor), row-major `w` x `h`.
     pub fn scene(&self) -> &[u32] {
         self.scene
     }
 
+    /// Fills `out` (`w` x `h`) with the frosted view used behind windows:
+    /// the blurred wallpaper, upscaled smoothly and pulled toward `tint`.
+    pub fn frosted(&mut self, out: &mut [u32], tint: u32, alpha: u32) {
+        let grid = Backdrop { px: &mut *self.frost, w: self.frost_w, h: self.frost_h, scale: FROST_SCALE };
+        for y in 0..self.h {
+            for x in 0..self.w {
+                let c = grid.sample(x as i32 * 16 + 8, y as i32 * 16 + 8);
+                out[y * self.w + x] = gfx::mix(c, tint, alpha);
+            }
+        }
+    }
+
+    /// Index into `APPS` of the launcher entry at (x, y), if any.
+    pub fn launcher_hit(&self, x: i32, y: i32) -> Option<usize> {
+        self.launcher.iter().position(|r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
+    }
+
     /// Paints the whole desktop into `scene` (not yet on screen).
     pub fn paint(&mut self, facts: &Facts, clock: Option<Clock>) {
-        let start = rdtsc();
         paint_caustics(&mut Canvas::new(&mut *self.wallpaper, self.w, self.h));
         let mut frost = Backdrop { px: &mut *self.frost, w: self.frost_w, h: self.frost_h, scale: FROST_SCALE };
         frost.downsample(&Canvas::new(&mut *self.wallpaper, self.w, self.h));
@@ -211,8 +210,7 @@ impl Desktop {
 
         self.scene.copy_from_slice(self.wallpaper);
         self.paint_hero(clock);
-        let elapsed_ms = (rdtsc() - start) / facts.tsc_per_ms.max(1);
-        self.paint_status(facts, elapsed_ms);
+        self.paint_launcher(facts);
     }
 
     /// Clock + date. Assumes the hero rows of `scene` hold plain wallpaper.
@@ -249,25 +247,21 @@ impl Desktop {
         label(&mut c, &DATE, x, l.date_y, date.as_bytes(), 230);
     }
 
-    /// Frosted lens in the bottom-left corner with what BarOS knows about itself.
-    fn paint_status(&mut self, facts: &Facts, paint_ms: u64) {
+    /// Frosted lens in the bottom-left corner: the app launcher.
+    fn paint_launcher(&mut self, facts: &Facts) {
         let mut lines: [Line; STATUS_MAX_LINES as usize] = Default::default();
-        let _ = write!(lines[0], "Boot stage 0.2, running inside UEFI");
-        let _ = write!(lines[1], "{} x {} display, painted in {} ms", self.w, self.h, paint_ms);
-        let rev = facts.firmware_revision;
-        let _ = write!(lines[2], "{} firmware {}.{}", facts.vendor, rev >> 16, rev & 0xffff);
-        let _ = write!(lines[3], "{}", facts.pointers);
-        let count = if facts.watchdog_disabled {
-            4
-        } else {
-            let _ = write!(lines[4], "Watchdog still armed: firmware resets in ~5 min");
-            5
-        };
+        for (line, app) in lines.iter_mut().zip(APPS) {
+            let _ = write!(line, "{app}");
+        }
+        let _ = write!(lines[APPS.len()], "{} x {}, {} MiB RAM", self.w, self.h, facts.memory_mib);
+        let count = APPS.len() + 1;
+        const HINT_GAP: i32 = 40;
+        let hint_w = gfx::text_width(&UI, b"F0", 0) + HINT_GAP;
 
         const TITLE: &[u8] = b"BarOS";
         let text_w = lines[..count]
             .iter()
-            .map(|l| gfx::text_width(&UI, l.as_bytes(), 0))
+            .map(|l| gfx::text_width(&UI, l.as_bytes(), 0) + hint_w)
             .chain([gfx::text_width(&UI_STRONG, TITLE, 0)])
             .max()
             .unwrap_or(0);
@@ -301,69 +295,30 @@ impl Desktop {
         let (x, mut y) = (panel.rect.x + STATUS_PAD, panel.rect.y + STATUS_PAD);
         label(&mut c, &UI_STRONG, x, y, TITLE, 256);
         y += UI_STRONG.height as i32 + STATUS_TITLE_GAP;
+        let right = panel.rect.x + pw - STATUS_PAD;
         for (i, l) in lines[..count].iter().enumerate() {
-            label(&mut c, &UI, x, y + i as i32 * STATUS_LEADING, l.as_bytes(), if i == 0 { 170 } else { 235 });
+            let ly = y + i as i32 * STATUS_LEADING;
+            if i < APPS.len() {
+                label(&mut c, &UI, x, ly, l.as_bytes(), 240);
+                let hint = [b'F', b'1' + i as u8];
+                label(&mut c, &UI, right - gfx::text_width(&UI, &hint, 0), ly, &hint, 130);
+                self.launcher[i] = Rect::new(panel.rect.x, ly - (STATUS_LEADING - UI.height as i32) / 2, pw, STATUS_LEADING);
+            } else {
+                label(&mut c, &UI, x, ly + 6, l.as_bytes(), 150);
+            }
         }
     }
 
-    pub fn present(&mut self, gop: &mut GraphicsOutput) {
-        gop.blit(self.scene, self.w, (0, 0), (0, 0), self.w, self.h);
-        self.show_cursor(gop);
-    }
-
     /// Repaints the clock and date if the displayed minute changed.
-    pub fn tick_clock(&mut self, clock: Clock, gop: &mut GraphicsOutput) {
+    /// Returns the screen rows [top, bottom) that changed.
+    pub fn set_clock(&mut self, clock: Clock) -> Option<(usize, usize)> {
         if self.clock == Some(clock) {
-            return;
+            return None;
         }
         let (top, bottom) = self.layout.hero_rows;
         self.scene[top * self.w..bottom * self.w].copy_from_slice(&self.wallpaper[top * self.w..bottom * self.w]);
         self.paint_hero(Some(clock));
-        gop.blit(self.scene, self.w, (0, top), (0, top), self.w, bottom - top);
-        if self.cursor.is_some_and(|(_, y)| (top as i32..bottom as i32).contains(&y)) {
-            self.show_cursor(gop);
-        }
-    }
-
-    pub fn place_cursor(&mut self, gop: &mut GraphicsOutput, x: i32, y: i32) {
-        let new = (x.clamp(0, self.w as i32 - 1), y.clamp(0, self.h as i32 - 1));
-        if self.cursor == Some(new) {
-            return;
-        }
-        if let Some(old) = self.cursor {
-            let (cw, ch) = self.cursor_extent(old);
-            gop.blit(self.scene, self.w, (old.0 as usize, old.1 as usize), (old.0 as usize, old.1 as usize), cw, ch);
-        }
-        self.cursor = Some(new);
-        self.show_cursor(gop);
-    }
-
-    pub fn move_cursor(&mut self, gop: &mut GraphicsOutput, dx: i32, dy: i32) {
-        let (x, y) = self.cursor.unwrap_or((self.w as i32 / 2, self.h as i32 / 2));
-        self.place_cursor(gop, x + dx, y + dy);
-    }
-
-    /// Cursor size clipped to the screen edge.
-    fn cursor_extent(&self, (x, y): (i32, i32)) -> (usize, usize) {
-        (CURSOR_W.min(self.w - x as usize), CURSOR_H.min(self.h - y as usize))
-    }
-
-    /// Composites the cursor over the scene in a small buffer and blits only that.
-    fn show_cursor(&mut self, gop: &mut GraphicsOutput) {
-        let Some((x, y)) = self.cursor else { return };
-        let (x, y) = (x as usize, y as usize);
-        let (cw, ch) = self.cursor_extent((x as i32, y as i32));
-        for row in 0..ch {
-            for col in 0..cw {
-                let under = self.scene[(y + row) * self.w + x + col];
-                self.cursor_buf[row * CURSOR_W + col] = match CURSOR[row][col] {
-                    b'X' => gfx::mix(under, BLACK, 220),
-                    b'.' => WHITE,
-                    _ => under,
-                };
-            }
-        }
-        gop.blit(self.cursor_buf, CURSOR_W, (0, 0), (x, y), cw, ch);
+        Some((top, bottom))
     }
 }
 
@@ -447,7 +402,7 @@ fn label(c: &mut Canvas, font: &Font, x: i32, y: i32, s: &[u8], alpha: u32) {
     gfx::text(c, font, x, y, s, WHITE, alpha, 0);
 }
 
-fn month_name(month: u8) -> &'static str {
+pub fn month_name(month: u8) -> &'static str {
     const MONTHS: [&str; 12] = [
         "January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
         "November", "December",
@@ -456,7 +411,7 @@ fn month_name(month: u8) -> &'static str {
 }
 
 /// Day of the week (Sakamoto's method); out-of-range RTC values give "?".
-fn weekday(year: u16, month: u8, day: u8) -> &'static str {
+pub fn weekday(year: u16, month: u8, day: u8) -> &'static str {
     const NAMES: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
     const T: [u32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) || year < 1600 {
@@ -496,35 +451,6 @@ impl Write for Line {
         self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
         self.len += n;
         if n < s.len() { Err(core::fmt::Error) } else { Ok(()) }
-    }
-}
-
-/// Time-stamp counter. Assumes an invariant TSC (true for VirtualBox, QEMU
-/// and CPUs from roughly 2008 on); used only for timing, never for correctness.
-pub fn rdtsc() -> u64 {
-    // SAFETY: `rdtsc` has no side effects and is available on every x86_64 CPU.
-    #[allow(unused_unsafe)]
-    unsafe {
-        core::arch::x86_64::_rdtsc()
-    }
-}
-
-/// Polls whichever pointer devices exist and moves the cursor.
-pub fn poll_pointers(
-    desktop: &mut Desktop,
-    gop: &mut GraphicsOutput,
-    absolute: &mut Option<&mut AbsolutePointer>,
-    relative: &mut Option<&mut SimplePointer>,
-) {
-    if let Some(p) = absolute.as_deref_mut()
-        && let Some((x, y)) = p.poll(desktop.w as u32, desktop.h as u32)
-    {
-        desktop.place_cursor(gop, x, y);
-    }
-    if let Some(p) = relative.as_deref_mut()
-        && let Some((dx, dy)) = p.poll()
-    {
-        desktop.move_cursor(gop, dx, dy);
     }
 }
 

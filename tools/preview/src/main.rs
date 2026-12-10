@@ -1,9 +1,11 @@
 //! Host preview of the BarOS desktop.
 //!
-//! Compiles the kernel's own `gfx`, `font`, `desktop` (and `uefi`, for
-//! types) sources for the host, paints one frame and writes it as a BMP.
+//! Compiles the kernel's own `gfx`, `font` and `desktop` sources for the
+//! host, paints one frame and writes it as a BMP. Windows, the cursor and
+//! everything else in the kernel need QEMU (see README).
 //! Usage: cargo run --release -- [width height [out.bmp]]
-//! `cargo test` here also runs the renderer's unit tests.
+//! `cargo test` here also runs the unit tests of those modules plus the
+//! kernel's pure-logic `heap` and `keymap`.
 
 #![allow(dead_code)]
 #![allow(clippy::precedence, clippy::needless_range_loop)]
@@ -14,10 +16,12 @@ mod desktop;
 mod font;
 #[path = "../../../src/gfx.rs"]
 mod gfx;
-#[path = "../../../src/uefi.rs"]
-mod uefi;
+#[path = "../../../src/heap.rs"]
+mod heap;
+#[path = "../../../src/keymap.rs"]
+mod keymap;
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -25,23 +29,11 @@ fn main() {
     let h: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(800);
     let out = args.get(3).map_or("preview.bmp", String::as_str);
 
-    // Calibrate the TSC the same way the kernel does, against a known delay.
-    let t0 = desktop::rdtsc();
-    std::thread::sleep(Duration::from_millis(50));
-    let tsc_per_ms = (desktop::rdtsc() - t0) / 50;
-
-    let mut desk = desktop::Desktop::new(w, h, |n| Ok(Box::leak(vec![0u32; n].into_boxed_slice())))
+    let mut desk = desktop::Desktop::new(w, h, |n| Some(Box::leak(vec![0u32; n].into_boxed_slice())))
         .expect("allocation cannot fail on the host");
-    let facts = desktop::Facts {
-        watchdog_disabled: true,
-        vendor: "Host preview",
-        firmware_revision: 0x0001_0000,
-        pointers: "Pointer: tablet",
-        tsc_per_ms,
-    };
     let clock = desktop::Clock { year: 2026, month: 12, day: 9, hour: 9, minute: 41 };
     let start = Instant::now();
-    desk.paint(&facts, Some(clock));
+    desk.paint(&desktop::Facts { memory_mib: 256 }, Some(clock));
     println!("painted {w}x{h} in {:.1} ms", start.elapsed().as_secs_f64() * 1000.0);
 
     std::fs::write(out, bmp(desk.scene(), w, h)).expect("write BMP");

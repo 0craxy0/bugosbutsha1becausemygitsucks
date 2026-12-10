@@ -1,0 +1,452 @@
+//! Processes: the scheduler, the ELF loader and the system calls.
+//!
+//! Task 0 is the kernel's UI loop on the boot stack. Every other task is a
+//! ring-3 program with its own address space and a 16 KiB kernel stack.
+//! Context switches happen only in `interrupt_dispatch` (kernel.rs): it
+//! hands the interrupted frame to `Scheduler::switch` and resumes whatever
+//! frame comes back. A user task is always interrupted from ring 3, so its
+//! saved frame sits at the top of its own kernel stack (TSS.rsp0).
+//!
+//! All scheduler state lives in `SCHED` (a `Global`): interrupt handlers
+//! touch it with interrupts already off, and task 0 goes through `with`.
+
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use crate::arch::{self, Frame, Global, USER_CODE, USER_DATA};
+use crate::mem::{AddressSpace, PAGE, USER_BASE};
+
+const KSTACK: usize = 16 * 1024;
+/// User stack: 64 KiB ending 1 GiB into user space.
+const USER_STACK_TOP: u64 = USER_BASE + (1 << 30);
+const USER_STACK: u64 = 64 * 1024;
+/// Programs must fit below this (keeps them clear of the stack).
+const USER_IMAGE_MAX: u64 = 256 << 20;
+/// Output a task may queue before `write` starts reporting 0 bytes written.
+const OUT_CAP: usize = 64 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Ready,
+    Sleeping { until: u64 },
+    Exited(i64),
+}
+
+#[repr(C, align(16))]
+struct KernelStack([u8; KSTACK]);
+
+pub struct Task {
+    pub pid: u64,
+    pub name: &'static str,
+    pub state: State,
+    /// Saved frame (task 0: wherever it was interrupted).
+    frame: *mut Frame,
+    kstack: Option<Box<KernelStack>>,
+    space: Option<AddressSpace>,
+    /// Mapped user ranges [start, end): what system calls may touch.
+    extents: Vec<(u64, u64)>,
+    pub output: Vec<u8>,
+    pub input: VecDeque<u8>,
+    pub cpu_ticks: u64,
+    /// Window of the terminal that started it.
+    pub owner: usize,
+}
+
+impl Task {
+    fn kstack_top(&self) -> u64 {
+        self.kstack.as_ref().map_or(0, |s| s.0.as_ptr() as u64 + KSTACK as u64)
+    }
+
+    pub fn memory(&self) -> u64 {
+        self.space.as_ref().map_or(0, |s| s.bytes()) + if self.kstack.is_some() { KSTACK as u64 } else { 0 }
+    }
+
+    fn user_range_ok(&self, ptr: u64, len: u64) -> bool {
+        let Some(end) = ptr.checked_add(len) else { return false };
+        len == 0 || self.extents.iter().any(|&(s, e)| s <= ptr && end <= e)
+    }
+}
+
+pub struct Scheduler {
+    pub tasks: Vec<Task>,
+    current: usize,
+    next_pid: u64,
+    pub ticks: u64,
+    /// Ticks spent halted in task 0 with nothing to do.
+    pub idle_ticks: u64,
+}
+
+/// Set by task 0 around its `hlt`, so idle time is not billed as kernel CPU.
+pub static IDLE: AtomicBool = AtomicBool::new(false);
+
+pub static SCHED: Global<Scheduler> = Global::new(Scheduler { tasks: Vec::new(), current: 0, next_pid: 1, ticks: 0, idle_ticks: 0 });
+
+/// Registers task 0 (the running kernel loop). Call once before interrupts are enabled.
+pub fn init() {
+    SCHED.with(|s| {
+        s.tasks.push(Task {
+            pid: 0,
+            name: "kernel",
+            state: State::Ready,
+            frame: core::ptr::null_mut(),
+            kstack: None,
+            space: None,
+            extents: Vec::new(),
+            output: Vec::new(),
+            input: VecDeque::new(),
+            cpu_ticks: 0,
+            owner: usize::MAX,
+        });
+    });
+}
+
+pub fn idle_ticks() -> u64 {
+    SCHED.with(|s| s.idle_ticks)
+}
+
+pub fn uptime_ms() -> u64 {
+    SCHED.with(|s| s.ticks) * arch::MS_PER_TICK
+}
+
+impl Scheduler {
+    fn cur(&mut self) -> &mut Task {
+        &mut self.tasks[self.current]
+    }
+
+    /// True if some user task could run now (task 0 then yields instead of halting).
+    pub fn user_ready(&self) -> bool {
+        self.tasks.iter().skip(1).any(|t| t.state == State::Ready)
+    }
+
+    /// Saves `frame` as the current task's and returns the frame to resume:
+    /// the next ready task in round-robin order, or `to_kernel` forces task 0.
+    pub fn switch(&mut self, frame: *mut Frame, to_kernel: bool) -> *mut Frame {
+        self.tasks[self.current].frame = frame;
+        let n = self.tasks.len();
+        let next = if to_kernel {
+            0
+        } else {
+            (1..=n).map(|i| (self.current + i) % n).find(|&i| self.tasks[i].state == State::Ready).unwrap_or(0)
+        };
+        self.current = next;
+        let t = &self.tasks[next];
+        if next != 0 {
+            arch::set_kernel_stack(t.kstack_top());
+        }
+        let cr3 = t.space.as_ref().map_or_else(crate::mem::kernel_pml4, |s| s.pml4);
+        if arch::read_cr3() != cr3 {
+            // SAFETY: every address space maps the kernel identically (shared PML4[0]).
+            unsafe { arch::write_cr3(cr3) };
+        }
+        t.frame
+    }
+
+    /// Timer tick bookkeeping: CPU accounting and waking sleepers.
+    pub fn tick(&mut self) {
+        self.ticks += 1;
+        let now = self.ticks;
+        if self.current == 0 && IDLE.load(Ordering::Relaxed) {
+            self.idle_ticks += 1;
+        } else {
+            self.cur().cpu_ticks += 1;
+        }
+        for t in &mut self.tasks {
+            if let State::Sleeping { until } = t.state
+                && until <= now
+            {
+                t.state = State::Ready;
+            }
+        }
+    }
+
+    /// Ends the current user task (fault or exit). The caller then switches away.
+    pub fn exit_current(&mut self, code: i64, message: &str) {
+        let t = self.cur();
+        t.output.extend_from_slice(message.as_bytes());
+        t.state = State::Exited(code);
+    }
+
+    /// Runs system call `frame.rax` for the current task. Returns true if the
+    /// caller must switch tasks (the task yielded, slept or exited).
+    pub fn syscall(&mut self, frame: &mut Frame) -> bool {
+        let (a, b) = (frame.rdi, frame.rsi);
+        let ticks = self.ticks;
+        let pid = self.cur().pid;
+        let t = self.cur();
+        let (ret, switch) = match frame.rax {
+            0 => {
+                t.state = State::Exited(a as i64);
+                (0, true)
+            }
+            1 => {
+                if !t.user_range_ok(a, b) {
+                    (u64::MAX, false)
+                } else if t.output.len() >= OUT_CAP {
+                    (0, true) // the terminal has not caught up: let it run
+                } else {
+                    let n = (b as usize).min(OUT_CAP - t.output.len());
+                    // SAFETY: [a, a+n) lies in this task's mapped user memory
+                    // (checked above) and its address space is the live CR3.
+                    let bytes = unsafe { core::slice::from_raw_parts(a as *const u8, n) };
+                    t.output.extend_from_slice(bytes);
+                    (n as u64, false)
+                }
+            }
+            2 => (t.input.pop_front().map_or(0, u64::from), false),
+            3 => (0, true),
+            4 => {
+                let wait = a.div_ceil(arch::MS_PER_TICK).max(1);
+                t.state = State::Sleeping { until: ticks.saturating_add(wait) };
+                (0, true)
+            }
+            5 => (ticks * arch::MS_PER_TICK, false),
+            6 => (pid, false),
+            _ => (u64::MAX, false),
+        };
+        frame.rax = ret;
+        switch
+    }
+}
+
+// ---------------------------------------------------------------- spawning
+
+/// Loads `elf` as a new ring-3 process owned by terminal window `owner`.
+pub fn spawn(name: &'static str, elf: &[u8], owner: usize) -> Result<u64, &'static str> {
+    let mut space = AddressSpace::new().ok_or("out of memory")?;
+    let mut extents = Vec::new();
+    let entry = load_elf(elf, &mut space, &mut extents)?;
+    let stack_bottom = USER_STACK_TOP - USER_STACK;
+    for page in (stack_bottom..USER_STACK_TOP).step_by(PAGE as usize) {
+        space.map(page).ok_or("out of memory")?;
+    }
+    extents.push((stack_bottom, USER_STACK_TOP));
+
+    let mut kstack = Box::new(KernelStack([0; KSTACK]));
+    let top = kstack.0.as_mut_ptr() as u64 + KSTACK as u64;
+    let frame = (top - size_of::<Frame>() as u64) as *mut Frame;
+    // SAFETY: the frame lies inside the new kernel stack, suitably aligned.
+    unsafe {
+        frame.write(Frame {
+            rip: entry,
+            cs: USER_CODE as u64,
+            rflags: 0x202, // IF set
+            // Like just after a `call`: rsp % 16 == 8 at the entry function.
+            rsp: USER_STACK_TOP - 8,
+            ss: USER_DATA as u64,
+            ..Frame::default()
+        })
+    };
+    Ok(SCHED.with(|s| {
+        let pid = s.next_pid;
+        s.next_pid += 1;
+        s.tasks.push(Task {
+            pid,
+            name,
+            state: State::Ready,
+            frame,
+            kstack: Some(kstack),
+            space: Some(space),
+            extents,
+            output: Vec::new(),
+            input: VecDeque::new(),
+            cpu_ticks: 0,
+            owner,
+        });
+        pid
+    }))
+}
+
+/// Marks `pid` exited (from task 0: the task is not running right now).
+pub fn kill(pid: u64, message: &str) -> bool {
+    SCHED.with(|s| match s.tasks.iter_mut().skip(1).find(|t| t.pid == pid) {
+        Some(t) if !matches!(t.state, State::Exited(_)) => {
+            t.output.extend_from_slice(message.as_bytes());
+            t.state = State::Exited(128 + 9);
+            true
+        }
+        _ => false,
+    })
+}
+
+/// What task 0 collects each loop: output per task, and the tasks that ended.
+pub struct Reaped {
+    pub pid: u64,
+    pub owner: usize,
+    pub code: i64,
+}
+
+/// Moves queued output into `sink(owner, pid, bytes)` and frees exited tasks.
+pub fn collect(mut sink: impl FnMut(usize, u64, &[u8]), reaped: &mut Vec<Reaped>) {
+    // Pull data out under the lock, then call `sink` (which may allocate and draw) outside it.
+    let mut out: Vec<(usize, u64, Vec<u8>)> = Vec::new();
+    let mut dead: Vec<Task> = Vec::new();
+    SCHED.with(|s| {
+        for t in s.tasks.iter_mut().skip(1) {
+            if !t.output.is_empty() {
+                out.push((t.owner, t.pid, core::mem::take(&mut t.output)));
+            }
+        }
+        // Task 0 is current while it runs this, so removing others is safe.
+        let mut i = 1;
+        while i < s.tasks.len() {
+            if matches!(s.tasks[i].state, State::Exited(_)) {
+                dead.push(s.tasks.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+    });
+    for (owner, pid, bytes) in &out {
+        sink(*owner, *pid, bytes);
+    }
+    for t in dead {
+        let State::Exited(code) = t.state else { continue };
+        reaped.push(Reaped { pid: t.pid, owner: t.owner, code });
+        crate::kprintln!("pid {} ({}) exited with {}", t.pid, t.name, code);
+        drop(t); // frees its address space and kernel stack
+    }
+}
+
+/// Queues a key for `pid`'s `read_key`.
+pub fn send_key(pid: u64, key: u8) {
+    SCHED.with(|s| {
+        if let Some(t) = s.tasks.iter_mut().find(|t| t.pid == pid) {
+            t.input.push_back(key);
+        }
+    });
+}
+
+/// One row of `ps` / the system monitor.
+pub struct Info {
+    pub pid: u64,
+    pub name: &'static str,
+    pub state: State,
+    pub cpu_ticks: u64,
+    pub memory: u64,
+}
+
+pub fn list() -> Vec<Info> {
+    SCHED.with(|s| {
+        s.tasks
+            .iter()
+            .map(|t| Info { pid: t.pid, name: t.name, state: t.state, cpu_ticks: t.cpu_ticks, memory: t.memory() })
+            .collect()
+    })
+}
+
+pub fn pids_owned_by(owner: usize) -> Vec<u64> {
+    SCHED.with(|s| s.tasks.iter().skip(1).filter(|t| t.owner == owner).map(|t| t.pid).collect())
+}
+
+/// Debug name for an exception vector.
+pub fn exception_name(vector: u64) -> &'static str {
+    match vector {
+        0 => "Divide error",
+        3 => "Breakpoint",
+        6 => "Invalid instruction",
+        13 => "General protection fault",
+        14 => "Segmentation fault",
+        _ => "CPU exception",
+    }
+}
+
+// ---------------------------------------------------------------- ELF loader
+
+fn rd<const N: usize>(b: &[u8], at: u64) -> Result<[u8; N], &'static str> {
+    let at = usize::try_from(at).map_err(|_| "bad ELF offset")?;
+    b.get(at..at.checked_add(N).ok_or("bad ELF offset")?)
+        .and_then(|s| s.try_into().ok())
+        .ok_or("truncated ELF")
+}
+
+fn u16_at(b: &[u8], at: u64) -> Result<u64, &'static str> {
+    Ok(u16::from_le_bytes(rd(b, at)?) as u64)
+}
+
+fn u32_at(b: &[u8], at: u64) -> Result<u64, &'static str> {
+    Ok(u32::from_le_bytes(rd(b, at)?) as u64)
+}
+
+fn u64_at(b: &[u8], at: u64) -> Result<u64, &'static str> {
+    Ok(u64::from_le_bytes(rd(b, at)?))
+}
+
+/// Maps a static-PIE ELF (ET_DYN, x86_64) at `USER_BASE`, applies its
+/// R_X86_64_RELATIVE relocations and returns the entry address.
+/// The file is untrusted input: every offset and size is checked.
+fn load_elf(elf: &[u8], space: &mut AddressSpace, extents: &mut Vec<(u64, u64)>) -> Result<u64, &'static str> {
+    if rd::<4>(elf, 0)? != *b"\x7fELF" || rd::<2>(elf, 4)? != [2, 1] {
+        return Err("not a 64-bit little-endian ELF");
+    }
+    if u16_at(elf, 16)? != 3 || u16_at(elf, 18)? != 0x3e {
+        return Err("not an x86_64 position-independent executable");
+    }
+    let entry = u64_at(elf, 24)?;
+    let (phoff, phentsize, phnum) = (u64_at(elf, 32)?, u16_at(elf, 54)?, u16_at(elf, 56)?);
+    if phentsize < 56 {
+        return Err("bad program header size");
+    }
+    let mut dynamic = None;
+    let mut image_end = 0;
+    for i in 0..phnum {
+        let ph = phoff + i * phentsize;
+        let (kind, offset, vaddr) = (u32_at(elf, ph)?, u64_at(elf, ph + 8)?, u64_at(elf, ph + 16)?);
+        let (filesz, memsz) = (u64_at(elf, ph + 32)?, u64_at(elf, ph + 40)?);
+        match kind {
+            1 => {
+                let end = vaddr.checked_add(memsz).filter(|&e| e <= USER_IMAGE_MAX && filesz <= memsz);
+                let end = end.ok_or("segment out of range")?;
+                let data = usize::try_from(offset)
+                    .ok()
+                    .zip(usize::try_from(filesz).ok())
+                    .and_then(|(o, n)| elf.get(o..o.checked_add(n)?))
+                    .ok_or("segment outside the file")?;
+                // Map every page (zeroed: covers .bss), then copy the file part.
+                let first = vaddr & !(PAGE - 1);
+                for page in (first..end).step_by(PAGE as usize) {
+                    space.map(USER_BASE + page).ok_or("out of memory")?;
+                }
+                space.write(USER_BASE + vaddr, data).ok_or("out of memory")?;
+                extents.push((USER_BASE + first, USER_BASE + end.next_multiple_of(PAGE)));
+                image_end = image_end.max(end);
+            }
+            2 => dynamic = Some((offset, filesz)),
+            _ => {}
+        }
+    }
+    if entry >= image_end {
+        return Err("entry point outside the program");
+    }
+    let Some((dyn_off, dyn_size)) = dynamic else { return Ok(USER_BASE + entry) };
+    let (mut rela, mut relasz, mut relaent) = (0, 0, 24);
+    for i in 0..dyn_size / 16 {
+        let (tag, val) = (u64_at(elf, dyn_off + i * 16)?, u64_at(elf, dyn_off + i * 16 + 8)?);
+        match tag {
+            0 => break,
+            7 => rela = val,
+            8 => relasz = val,
+            9 => relaent = val,
+            0x24 => return Err("RELR relocations are not supported"),
+            _ => {}
+        }
+    }
+    if relaent < 24 {
+        return Err("bad relocation entry size");
+    }
+    // DT_RELA is a virtual address; in these files it equals the file offset
+    // (first segment maps offset 0 at vaddr 0). Checked: it must be inside the file.
+    for i in 0..relasz / relaent {
+        let r = rela + i * relaent;
+        let (offset, info, addend) = (u64_at(elf, r)?, u64_at(elf, r + 8)?, u64_at(elf, r + 16)?);
+        if info & 0xffff_ffff != 8 {
+            return Err("unsupported relocation type");
+        }
+        if offset.checked_add(8).is_none_or(|e| e > image_end) {
+            return Err("relocation outside the program");
+        }
+        space.write(USER_BASE + offset, &(USER_BASE.wrapping_add(addend)).to_le_bytes()).ok_or("out of memory")?;
+    }
+    Ok(USER_BASE + entry)
+}

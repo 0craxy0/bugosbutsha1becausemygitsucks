@@ -1,0 +1,503 @@
+//! Built-in apps: Terminal (shell + user programs), Notes (in-RAM text),
+//! System monitor. They draw into their window's buffer and react to keys;
+//! the window manager owns everything else.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt::Write;
+
+use crate::desktop::{month_name, weekday, APPS};
+use crate::font::UI;
+use crate::gfx::{self, Canvas, Rect, WHITE};
+use crate::keymap::{Key, KeyEvent};
+use crate::task::{self, State};
+use crate::{arch, mem, programs, rtc, wm};
+
+pub enum Action {
+    None,
+    Redraw,
+    Open(usize),
+    Close,
+}
+
+pub enum App {
+    Terminal(Terminal),
+    Notes(Notes),
+    Monitor(Monitor),
+}
+
+impl App {
+    pub fn new(index: usize, window: usize) -> Self {
+        match index {
+            1 => App::Notes(Notes { text: String::new() }),
+            2 => App::Monitor(Monitor::new()),
+            _ => App::Terminal(Terminal::new(window)),
+        }
+    }
+
+    pub fn title(&self) -> &str {
+        match self {
+            App::Terminal(t) => t.title(),
+            App::Notes(_) => APPS[1],
+            App::Monitor(_) => APPS[2],
+        }
+    }
+
+    pub fn size(&self) -> (i32, i32) {
+        match self {
+            App::Terminal(_) => (760, 460),
+            App::Notes(_) => (560, 420),
+            App::Monitor(_) => (520, 380),
+        }
+    }
+
+    pub fn draw(&mut self, c: &mut Canvas, area: Rect, focused: bool) {
+        match self {
+            App::Terminal(t) => t.draw(c, area, focused),
+            App::Notes(n) => draw_text(c, area, n.text.as_bytes(), focused),
+            App::Monitor(m) => m.draw(c, area),
+        }
+    }
+
+    pub fn key(&mut self, ev: KeyEvent) -> Action {
+        match self {
+            App::Terminal(t) => t.key(ev),
+            App::Notes(n) => n.key(ev),
+            App::Monitor(_) => Action::None,
+        }
+    }
+
+    pub fn click(&mut self, _x: i32, _y: i32) -> Action {
+        Action::None
+    }
+
+    pub fn output(&mut self, bytes: &[u8]) {
+        if let App::Terminal(t) = self {
+            t.write(bytes);
+        }
+    }
+
+    pub fn exited(&mut self, pid: u64, code: i64) {
+        if let App::Terminal(t) = self {
+            t.exited(pid, code);
+        }
+    }
+
+    /// Called once a second; true if the window should redraw.
+    pub fn tick(&mut self) -> bool {
+        match self {
+            App::Monitor(m) => {
+                m.sample();
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------- text layout
+
+const PAD: i32 = 16;
+const LEADING: i32 = UI.height as i32 + 5;
+/// Tab stops every TAB px (Inter is proportional, so tabs align by pixels).
+const TAB: i32 = 100;
+
+fn glyph_w(c: u8) -> i32 {
+    UI.glyph(c).map_or(0, |(_, w)| w as i32)
+}
+
+/// Splits `line` into visual rows no wider than `max` px; returns byte ranges.
+fn wrap(line: &[u8], max: i32) -> Vec<(usize, usize)> {
+    let mut rows = Vec::new();
+    let (mut start, mut x) = (0, 0);
+    for (i, &c) in line.iter().enumerate() {
+        let w = if c == b'\t' { TAB - x % TAB } else { glyph_w(c) };
+        if x + w > max && i > start {
+            rows.push((start, i));
+            (start, x) = (i, 0);
+            let w = if c == b'\t' { TAB } else { w };
+            x += w;
+        } else {
+            x += w;
+        }
+    }
+    rows.push((start, line.len()));
+    rows
+}
+
+/// Draws one row with tab stops; returns the x after the last glyph.
+fn draw_row(c: &mut Canvas, x0: i32, y: i32, row: &[u8], alpha: u32) -> i32 {
+    let mut x = 0;
+    for &ch in row {
+        if ch == b'\t' {
+            x += TAB - x % TAB;
+            continue;
+        }
+        gfx::text(c, &UI, x0 + x, y, &[ch], WHITE, alpha, 0);
+        x += glyph_w(ch);
+    }
+    x0 + x
+}
+
+/// Draws `lines` bottom-aligned in `area`: the newest text stays visible,
+/// older text scrolls off the top. Returns where the last row ended.
+fn draw_lines(c: &mut Canvas, area: Rect, lines: &[&[u8]]) -> (i32, i32) {
+    let max_w = area.w - 2 * PAD;
+    let rows_fit = ((area.h - 2 * PAD) / LEADING).max(1) as usize;
+    // Collect visual rows from the end until the area is full.
+    let mut rows: Vec<&[u8]> = Vec::new();
+    for line in lines.iter().rev() {
+        let wrapped = wrap(line, max_w);
+        for &(s, e) in wrapped.iter().rev() {
+            rows.push(&line[s..e]);
+        }
+        if rows.len() >= rows_fit {
+            break;
+        }
+    }
+    rows.truncate(rows_fit);
+    rows.reverse();
+    let mut end = (area.x + PAD, area.y + PAD);
+    for (i, row) in rows.iter().enumerate() {
+        let y = area.y + PAD + i as i32 * LEADING;
+        end = (draw_row(c, area.x + PAD, y, row, 225), y);
+    }
+    end
+}
+
+fn caret(c: &mut Canvas, (x, y): (i32, i32)) {
+    gfx::fill(c, gfx::RRect::new(Rect::new(x + 1, y + 1, 2, UI.height as i32 - 1), 1), WHITE, WHITE, 200);
+}
+
+/// Text split at '\n', drawn with an optional caret at the end.
+fn draw_text(c: &mut Canvas, area: Rect, text: &[u8], caret_on: bool) {
+    let lines: Vec<&[u8]> = text.split(|&b| b == b'\n').collect();
+    let end = draw_lines(c, area, &lines);
+    if caret_on {
+        caret(c, end);
+    }
+}
+
+// ---------------------------------------------------------------- terminal
+
+const PROMPT: &str = "bar $ ";
+const SCROLLBACK: usize = 400;
+
+pub struct Terminal {
+    window: usize,
+    /// Logical lines; the last one is still being written to.
+    lines: Vec<String>,
+    input: String,
+    /// The program that owns the keyboard, while one runs.
+    foreground: Option<(u64, &'static str)>,
+    title: String,
+}
+
+impl Terminal {
+    fn new(window: usize) -> Self {
+        let mut t = Self { window, lines: Vec::new(), input: String::new(), foreground: None, title: String::new() };
+        t.lines.push(String::new());
+        t.print("BarOS terminal. Type help for commands, or a program name to run it.\n");
+        t.set_title();
+        t
+    }
+
+    fn title(&self) -> &str {
+        &self.title
+    }
+
+    fn set_title(&mut self) {
+        self.title.clear();
+        match self.foreground {
+            Some((pid, name)) => {
+                let _ = write!(self.title, "Terminal: {name} (pid {pid})");
+            }
+            None => self.title.push_str(APPS[0]),
+        }
+    }
+
+    fn print(&mut self, s: &str) {
+        self.write(s.as_bytes());
+    }
+
+    /// Appends program or shell output ('\n' new line, 8 erases a character).
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            let line = self.lines.last_mut().expect("never empty");
+            match b {
+                b'\n' => self.lines.push(String::new()),
+                8 => {
+                    line.pop();
+                }
+                b'\t' | 0x20..=0x7e => line.push(b as char),
+                _ => {}
+            }
+        }
+        if self.lines.len() > SCROLLBACK {
+            self.lines.drain(..self.lines.len() - SCROLLBACK);
+        }
+    }
+
+    fn fresh_line(&mut self) {
+        if !self.lines.last().is_some_and(String::is_empty) {
+            self.lines.push(String::new());
+        }
+    }
+
+    fn exited(&mut self, pid: u64, code: i64) {
+        if self.foreground.is_some_and(|(p, _)| p == pid) {
+            self.foreground = None;
+            self.set_title();
+        }
+        self.fresh_line();
+        // Faults and kills already printed why; report plain exit codes only.
+        if (1..128).contains(&code) {
+            let mut s = String::new();
+            let _ = writeln!(s, "[pid {pid} exited with code {code}]");
+            self.print(&s);
+        }
+    }
+
+    fn draw(&mut self, c: &mut Canvas, area: Rect, focused: bool) {
+        let prompt_line;
+        let mut lines: Vec<&[u8]> = self.lines.iter().map(|l| l.as_bytes()).collect();
+        if self.foreground.is_none() {
+            prompt_line = alloc::format!("{}{PROMPT}{}", self.lines.last().map_or("", |l| l.as_str()), self.input);
+            *lines.last_mut().expect("never empty") = prompt_line.as_bytes();
+        }
+        let end = draw_lines(c, area, &lines);
+        if focused {
+            caret(c, end);
+        }
+    }
+
+    fn key(&mut self, ev: KeyEvent) -> Action {
+        if let Some((pid, _)) = self.foreground {
+            match ev.key {
+                Key::Char(b'c') if ev.ctrl => {
+                    task::kill(pid, "^C\n");
+                }
+                Key::Char(ch) if !ev.ctrl => task::send_key(pid, ch),
+                Key::Enter => task::send_key(pid, b'\n'),
+                Key::Backspace => task::send_key(pid, 8),
+                Key::Tab => task::send_key(pid, b'\t'),
+                _ => return Action::None,
+            }
+            return Action::None; // the program echoes what it wants shown
+        }
+        match ev.key {
+            Key::Char(b'c') if ev.ctrl => {
+                let line = alloc::format!("{PROMPT}{}^C\n", self.input);
+                self.input.clear();
+                self.print(&line);
+            }
+            Key::Char(b'l') if ev.ctrl => {
+                self.lines.clear();
+                self.lines.push(String::new());
+            }
+            Key::Char(ch) if !ev.ctrl && self.input.len() < 200 => self.input.push(ch as char),
+            Key::Backspace => {
+                self.input.pop();
+            }
+            Key::Enter => {
+                let cmd = core::mem::take(&mut self.input);
+                let echo = alloc::format!("{PROMPT}{cmd}\n");
+                self.print(&echo);
+                return self.run(cmd.trim());
+            }
+            _ => return Action::None,
+        }
+        Action::Redraw
+    }
+
+    fn run(&mut self, line: &str) -> Action {
+        let (cmd, arg) = line.split_once(' ').map_or((line, ""), |(c, a)| (c, a.trim()));
+        let mut out = String::new();
+        let mut action = Action::Redraw;
+        match cmd {
+            "" => {}
+            "help" => out.push_str(
+                "help\tthis list\nclear\tclear the screen (Ctrl+L)\necho TEXT\tprint TEXT\n\
+                 date\tdate and time\nuptime\ttime since boot\nmem\tmemory use\nps\tprocesses\n\
+                 programs\tprograms you can run\nrun NAME\tstart a program (or just type NAME)\n\
+                 kill PID\tstop a process (Ctrl+C stops the one running here)\n\
+                 open APP\topen terminal, notes or monitor (also F1-F3)\nreboot, shutdown\n",
+            ),
+            "clear" => {
+                self.lines.clear();
+                self.lines.push(String::new());
+            }
+            "echo" => {
+                let _ = writeln!(out, "{arg}");
+            }
+            "date" => match rtc::now() {
+                Some(t) => {
+                    let c = t.clock;
+                    let _ = writeln!(
+                        out,
+                        "{}, {} {} {}, {:02}:{:02}:{:02}",
+                        weekday(c.year, c.month, c.day),
+                        c.day,
+                        month_name(c.month),
+                        c.year,
+                        c.hour,
+                        c.minute,
+                        t.second
+                    );
+                }
+                None => out.push_str("The real-time clock did not answer.\n"),
+            },
+            "uptime" => {
+                let s = task::uptime_ms() / 1000;
+                let _ = writeln!(out, "up {} h {} min {} s", s / 3600, s / 60 % 60, s % 60);
+            }
+            "mem" => {
+                let (free, total) = mem::heap_usage();
+                let (used, frames) = mem::frame_usage();
+                let _ = writeln!(out, "kernel heap\t{} of {} MiB free", free >> 20, total >> 20);
+                let _ = writeln!(out, "page frames\t{} of {} MiB in use", used / 256, frames / 256);
+            }
+            "ps" => {
+                out.push_str("PID\tSTATE\tCPU s\tMEMORY\tNAME\n");
+                for t in task::list() {
+                    let _ = writeln!(
+                        out,
+                        "{}\t{}\t{}\t{} KiB\t{}",
+                        t.pid,
+                        state_name(t.state),
+                        t.cpu_ticks * arch::MS_PER_TICK / 1000,
+                        t.memory / 1024,
+                        t.name
+                    );
+                }
+            }
+            "programs" => {
+                for p in &programs::PROGRAMS {
+                    let _ = writeln!(out, "{}\t{}", p.name, p.about);
+                }
+            }
+            "kill" => match arg.parse::<u64>() {
+                Ok(0) => out.push_str("kill: pid 0 is the kernel.\n"),
+                Ok(pid) if task::kill(pid, "Killed\n") => {}
+                Ok(pid) => {
+                    let _ = writeln!(out, "kill: no process {pid}");
+                }
+                Err(_) => out.push_str("usage: kill PID\n"),
+            },
+            "open" => match wm::app_index(arg) {
+                Some(i) => action = Action::Open(i),
+                None => out.push_str("usage: open terminal|notes|monitor\n"),
+            },
+            "exit" => action = Action::Close,
+            "reboot" => arch::reboot(),
+            "shutdown" => arch::power_off(),
+            "run" => self.start(arg, &mut out),
+            name => self.start(name, &mut out),
+        }
+        self.print(&out);
+        action
+    }
+
+    fn start(&mut self, name: &str, out: &mut String) {
+        let Some(p) = programs::find(name) else {
+            let _ = writeln!(out, "{name}: command not found. Type help, or programs.");
+            return;
+        };
+        match task::spawn(p.name, p.elf, self.window) {
+            Ok(pid) => {
+                self.foreground = Some((pid, p.name));
+                self.set_title();
+            }
+            Err(e) => {
+                let _ = writeln!(out, "{}: cannot start: {e}", p.name);
+            }
+        }
+    }
+}
+
+fn state_name(s: State) -> &'static str {
+    match s {
+        State::Ready => "running",
+        State::Sleeping { .. } => "sleeping",
+        State::Exited(_) => "exited",
+    }
+}
+
+// ---------------------------------------------------------------- notes
+
+pub struct Notes {
+    text: String,
+}
+
+impl Notes {
+    fn key(&mut self, ev: KeyEvent) -> Action {
+        match ev.key {
+            Key::Char(ch) if !ev.ctrl && self.text.len() < 64 * 1024 => self.text.push(ch as char),
+            Key::Enter => self.text.push('\n'),
+            Key::Tab => self.text.push('\t'),
+            Key::Backspace => {
+                self.text.pop();
+            }
+            _ => return Action::None,
+        }
+        Action::Redraw
+    }
+}
+
+// ---------------------------------------------------------------- monitor
+
+pub struct Monitor {
+    /// (pid, cpu ticks) at the previous sample, and the tick count then.
+    last: Vec<(u64, u64)>,
+    last_ticks: u64,
+    last_idle: u64,
+    rows: Vec<String>,
+}
+
+impl Monitor {
+    fn new() -> Self {
+        let mut m = Self { last: Vec::new(), last_ticks: 0, last_idle: 0, rows: Vec::new() };
+        m.sample();
+        m
+    }
+
+    fn sample(&mut self) {
+        let ticks = task::uptime_ms() / arch::MS_PER_TICK;
+        let span = (ticks - self.last_ticks).max(1);
+        let tasks = task::list();
+        let mut rows = Vec::new();
+        let s = ticks * arch::MS_PER_TICK / 1000;
+        rows.push(alloc::format!("Up {} h {} min {} s", s / 3600, s / 60 % 60, s % 60));
+        let (free, total) = mem::heap_usage();
+        let (used, frames) = mem::frame_usage();
+        rows.push(alloc::format!("Kernel heap\t{} / {} MiB used", (total - free) >> 20, total >> 20));
+        rows.push(alloc::format!("Page frames\t{} / {} MiB used", used / 256, frames / 256));
+        let idle = task::idle_ticks();
+        let idle_pct = ((idle - self.last_idle) * 100 / span).min(100);
+        self.last_idle = idle;
+        rows.push(alloc::format!("CPU\t{}% busy", 100 - idle_pct));
+        rows.push(String::new());
+        rows.push(String::from("PID\tCPU\tMEMORY\tNAME"));
+        for t in &tasks {
+            let before = self.last.iter().find(|(p, _)| *p == t.pid).map_or(0, |&(_, c)| c);
+            let cpu = (t.cpu_ticks.saturating_sub(before) * 100 / span).min(100);
+            rows.push(alloc::format!("{}\t{}%\t{} KiB\t{}", t.pid, cpu, t.memory / 1024, t.name));
+        }
+        self.last = tasks.iter().map(|t| (t.pid, t.cpu_ticks)).collect();
+        self.last_ticks = ticks;
+        self.rows = rows;
+    }
+
+    fn draw(&self, c: &mut Canvas, area: Rect) {
+        let lines: Vec<&[u8]> = self.rows.iter().map(|r| r.as_bytes()).collect();
+        // Top-aligned table: draw rows directly.
+        for (i, l) in lines.iter().enumerate() {
+            let y = area.y + PAD + i as i32 * LEADING;
+            if y + LEADING > area.y + area.h - PAD / 2 {
+                break;
+            }
+            let alpha = if i == 5 { 150 } else { 225 };
+            draw_row(c, area.x + PAD, y, l, alpha);
+        }
+    }
+}
