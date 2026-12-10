@@ -13,6 +13,7 @@
 //! through each one is exact. This module has no kernel or firmware
 //! dependencies, which keeps it renderable on a host (see `tools/preview`).
 
+use alloc::vec::Vec;
 use core::fmt::Write;
 
 use crate::font::{Font, CLOCK, DATE, UI, UI_STRONG};
@@ -191,11 +192,10 @@ impl Desktop {
     /// the blurred wallpaper, upscaled smoothly and pulled toward `tint`.
     pub fn frosted(&mut self, out: &mut [u32], tint: u32, alpha: u32) {
         let grid = Backdrop { px: &mut *self.frost, w: self.frost_w, h: self.frost_h, scale: FROST_SCALE };
-        for y in 0..self.h {
-            for x in 0..self.w {
-                let c = grid.sample(x as i32 * 16 + 8, y as i32 * 16 + 8);
-                out[y * self.w + x] = gfx::mix(c, tint, alpha);
-            }
+        let w = self.w;
+        let mut rows = grid.row_sampler(w);
+        for (y, row) in out[..w * self.h].chunks_exact_mut(w).enumerate() {
+            rows.sample_row(&grid, y as i32 * 16 + 8, |x, c| row[x] = gfx::mix(c, tint, alpha));
         }
     }
 
@@ -356,19 +356,57 @@ fn sin(phase: i32) -> i32 {
     SIN[(phase & 1023) as usize]
 }
 
-/// Brightness (0..=256) of one caustic layer: bright where a sum of
-/// domain-warped waves crosses zero, which traces a net of thin curved lines
-/// like sunlight focused by a rippling water surface.
+/// One caustic layer at (u, v) is `caustic_warped(u + warp_u(v), v + warp_v(u))`:
+/// domain-warped waves, bright where their sum crosses zero, which traces a
+/// net of thin curved lines like sunlight focused by a rippling water surface.
+/// The warps are separate so a caller can hoist whichever depends only on
+/// the row or only on the column.
 #[inline]
-fn caustic_layer(u: i32, v: i32) -> i32 {
-    let u2 = u + (sin(v * 3 / 4 + 200) * 170 >> 12);
-    let v2 = v + (sin(u * 5 / 6 + 500) * 170 >> 12);
-    let s = sin(u2) + sin(v2 * 9 / 10 + u2 / 3) + sin((u2 - v2) * 2 / 3 + 333);
-    let t = (3 * 4096 - s.abs()) * 256 / (3 * 4096);
-    let t2 = t * t >> 8;
-    let t4 = t2 * t2 >> 8;
-    let t8 = t4 * t4 >> 8;
-    t8 * t8 >> 8 // ^16: thin, sharp lines
+fn warp_u(v: i32) -> i32 {
+    sin(v * 3 / 4 + 200) * 170 >> 12
+}
+
+#[inline]
+fn warp_v(u: i32) -> i32 {
+    sin(u * 5 / 6 + 500) * 170 >> 12
+}
+
+#[inline]
+fn caustic_warped(u2: i32, v2: i32) -> i32 {
+    caustic_sum(sin(u2) + sin(v2 * 9 / 10 + u2 / 3) + sin((u2 - v2) * 2 / 3 + 333))
+}
+
+#[inline]
+fn caustic_sum(s: i32) -> i32 {
+    // |s| <= 3 * 4096 (each sin is within +-4096)
+    LINES[s.unsigned_abs() as usize] as i32
+}
+
+/// Brightness of the caustic lines by |sum of waves|: closeness to zero,
+/// raised to the 16th power for thin, sharp lines. Built at compile time.
+static LINES: [u16; 3 * 4096 + 1] = {
+    let mut t = [0u16; 3 * 4096 + 1];
+    let mut a = 0;
+    while a <= 3 * 4096 {
+        let t1 = (3 * 4096 - a as i32) * 256 / (3 * 4096);
+        let t2 = t1 * t1 >> 8;
+        let t4 = t2 * t2 >> 8;
+        let t8 = t4 * t4 >> 8;
+        t[a] = (t8 * t8 >> 8) as u16;
+        a += 1;
+    }
+    t
+};
+
+/// What `paint_caustics` needs per column, computed once instead of per pixel.
+struct CausticColumn {
+    u: i32,
+    warp_v: i32,  // warp_v(u), for the coarse layer
+    fine_u: i32,  // u * 2: the fine layer's u, less its v / 3 term
+    fine_v: i32,  // -u / 4 + 400: the fine layer's v, less its v * 2 term
+    swell_a: i32, // u / 3
+    swell_b: i32, // u / 7
+    dx2: i32,     // dx * dx for the shallow pool
 }
 
 /// Paints the wallpaper: deep water lit from above, two caustic layers at
@@ -378,29 +416,41 @@ fn paint_caustics(c: &mut Canvas) {
     let (w, h) = (c.w as i32, c.h as i32);
     let long = w.max(h);
     let (cr, cg, cb) = (CAUSTIC >> 16 & 0xff, CAUSTIC >> 8 & 0xff, CAUSTIC & 0xff);
+    let cols: Vec<CausticColumn> = (0..w)
+        .map(|x| {
+            let u = x * 3400 / long; // ~3.3 waves across
+            let dx = (x - w / 2) * 256 / long;
+            CausticColumn { u, warp_v: warp_v(u), fine_u: u * 2, fine_v: -(u / 4) + 400, swell_a: u / 3, swell_b: u / 7, dx2: dx * dx }
+        })
+        .collect();
     for y in 0..h {
         // Light fades with depth; the ground darkens toward the bottom.
         let depth = y * 256 / h;
         let ground = gfx::mix(DEEP_WATER, ABYSS, depth as u32);
         let sunlight = 256 - depth * 3 / 4;
+        let dy = (y - h / 5) * 256 / long;
+        let dy2 = dy * dy;
+        let v = y * 3400 / long;
+        let (warp_u_v, fine_v3, fine_v2, swell_v5, swell_v4) = (warp_u(v), v / 3, v * 2, v / 5, v / 4);
+        let bayer = &BAYER[((y & 3) * 4) as usize..((y & 3) * 4 + 4) as usize];
         let row = &mut c.px[(y * w) as usize..((y + 1) * w) as usize];
-        for x in 0..w {
+        for (x, (px, col)) in row.iter_mut().zip(&cols).enumerate() {
             // A soft pool of shallower water toward the top center.
-            let (dx, dy) = ((x - w / 2) * 256 / long, (y - h / 5) * 256 / long);
-            let pool = (256 - (dx * dx + dy * dy) * 3 / 256).max(0) as u32;
+            let pool = (256 - (col.dx2 + dy2) * 3 / 256).max(0) as u32;
             let base = gfx::mix(ground, SHALLOWS, pool * 160 >> 8);
 
-            let (u, v) = (x * 3400 / long, y * 3400 / long); // ~3.3 waves across
-            let fine = caustic_layer(u * 2 + v / 3, v * 2 - u / 4 + 400);
-            let light = (caustic_layer(u, v) * 300 + fine * 90) >> 8;
+            let u = col.u;
+            let (fu, fv) = (col.fine_u + fine_v3, fine_v2 + col.fine_v);
+            let fine = caustic_warped(fu + warp_u(fv), fv + warp_v(fu));
+            let light = (caustic_warped(u + warp_u_v, v + col.warp_v) * 300 + fine * 90) >> 8;
             // Slow swell: some patches catch the sun, others stay calm and dark.
-            let swell = (sin(u / 3 + v / 5 + 150) + sin(v / 4 - u / 7 + 600) + 8192) >> 6; // 0..256
+            let swell = (sin(col.swell_a + swell_v5 + 150) + sin(swell_v4 - col.swell_b + 600) + 8192) >> 6; // 0..256
             let k = ((light * sunlight >> 8) * (64 + swell * 3 / 4) >> 8).clamp(0, 256) as u32;
 
             let (br, bg, bb) = (base >> 16 & 0xff, base >> 8 & 0xff, base & 0xff);
-            let d = (BAYER[((y & 3) * 4 + (x & 3)) as usize] * 16 + 8) as u32; // 1/256 steps
+            let d = (bayer[x & 3] * 16 + 8) as u32; // 1/256 steps
             let ch = |b: u32, l: u32| ((b * (256 - k) + l * k + d) >> 8).min(255);
-            row[x as usize] = rgb(ch(br, cr), ch(bg, cg), ch(bb, cb));
+            *px = rgb(ch(br, cr), ch(bg, cg), ch(bb, cb));
         }
     }
 }

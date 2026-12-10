@@ -884,9 +884,9 @@ impl M {
         let n = (self.width * self.height) as usize;
         let fb = &self.ram[self.fb_base as usize..self.fb_base as usize + n * 4];
         for (dst, src) in self.screen.as_chunks_mut::<4>().0.iter_mut().zip(fb.as_chunks::<4>().0) {
-            dst[0] = src[0];
+            dst[0] = src[2];
             dst[1] = src[1];
-            dst[2] = src[2];
+            dst[2] = src[0];
             dst[3] = 255;
         }
         true
@@ -1073,7 +1073,9 @@ impl M {
         self.put32(at, 0);
         self.put32(at + 4, self.width as u64);
         self.put32(at + 8, self.height as u64);
-        self.put32(at + 12, 0); // PixelRedGreenBlueReserved8BitPerColor
+        // PixelBlueGreenRedReserved8BitPerColor, like most real firmware: the
+        // kernel's own pixel layout, so it can copy frames without swapping.
+        self.put32(at + 12, 1);
         for k in 0..4 {
             self.put32(at + 16 + k * 4, 0);
         }

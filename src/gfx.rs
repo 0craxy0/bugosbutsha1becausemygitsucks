@@ -5,6 +5,8 @@
 //! (the layout UEFI `Blt` expects). Alpha values are 0..=256, where 256 is opaque.
 //! Distances inside shape code are in 1/16 pixel units ("q16").
 
+use alloc::vec::Vec;
+
 use crate::font::Font;
 
 pub const WHITE: u32 = 0x00ff_ffff;
@@ -180,6 +182,37 @@ pub fn shadow(c: &mut Canvas, rr: RRect, spread: i32, dy: i32, strength: u32) {
 
 // ---------------------------------------------------------------- backdrop
 
+/// Samples a `Backdrop` a row at a time (see `Backdrop::row_sampler`).
+/// Rows of the output that fall between the same two grid rows share the
+/// horizontally filtered values, so each costs one vertical blend per pixel.
+pub struct RowSampler {
+    taps: Vec<(u32, u32, u32)>, // per output x: grid ix, ix + 1 (clamped), fx
+    iy: usize,
+    top: Vec<u32>,
+    bottom: Vec<u32>,
+}
+
+impl RowSampler {
+    /// `Backdrop::sample(x * 16 + 8, y16)` for every x, passed to `put`.
+    pub fn sample_row(&mut self, grid: &Backdrop, y16: i32, mut put: impl FnMut(usize, u32)) {
+        let v = grid.to_grid(y16).clamp(0, (grid.h as i32 - 1) * 256);
+        let (iy, fy) = ((v >> 8) as usize, (v & 255) as u32);
+        if iy != self.iy {
+            self.iy = iy;
+            let row0 = &grid.px[iy * grid.w..(iy + 1) * grid.w];
+            let iy1 = (iy + 1).min(grid.h - 1);
+            let row1 = &grid.px[iy1 * grid.w..(iy1 + 1) * grid.w];
+            for ((&(a, b, fx), t), bo) in self.taps.iter().zip(&mut self.top).zip(&mut self.bottom) {
+                *t = mix(row0[a as usize], row0[b as usize], fx);
+                *bo = mix(row1[a as usize], row1[b as usize], fx);
+            }
+        }
+        for (x, (&t, &b)) in self.top.iter().zip(&self.bottom).enumerate() {
+            put(x, mix(t, b, fy));
+        }
+    }
+}
+
 /// An image seen through glass, sampled bilinearly. With `scale` s, pixel
 /// (i, j) represents full-resolution point ((i+0.5)*s, (j+0.5)*s); s = 1 is
 /// the sharp wallpaper, s = 4 a cheap quarter-size copy for frosted blur.
@@ -212,6 +245,19 @@ impl Backdrop<'_> {
         let row0 = &self.px[iy * self.w..];
         let row1 = &self.px[(iy + 1).min(self.h - 1) * self.w..];
         mix(mix(row0[ix], row0[ix1], fx), mix(row1[ix], row1[ix1], fx), fy)
+    }
+
+    /// A reusable sampler for whole rows at x = 0..w (q16 x * 16 + 8).
+    pub fn row_sampler(&self, w: usize) -> RowSampler {
+        let umax = (self.w as i32 - 1) * 256;
+        let taps = (0..w)
+            .map(|x| {
+                let u = self.to_grid(x as i32 * 16 + 8).clamp(0, umax);
+                let ix = (u >> 8) as usize;
+                (ix as u32, (ix + 1).min(self.w - 1) as u32, (u & 255) as u32)
+            })
+            .collect();
+        RowSampler { taps, iy: usize::MAX, top: alloc::vec![0; w], bottom: alloc::vec![0; w] }
     }
 
     /// Fills this grid with `src` box-averaged over `scale` x `scale` blocks
@@ -309,9 +355,56 @@ fn bevel_radius(bevel: usize) -> usize {
 /// Builds the height field for `mask` (`w` x `h`) into `height`.
 /// `line` must hold max(w, h). The mask needs `bevel` px of empty padding
 /// on every side or the bevel is cut off at the region edge.
+///
+/// Only the low byte of `height` is meaningful (every reader masks it), so
+/// this blurs that one channel: the same result as `Backdrop::blur` on it,
+/// at a third of the work.
 pub fn height_field(mask: &[u32], height: &mut [u32], w: usize, h: usize, bevel: usize, line: &mut [u32]) {
-    height.copy_from_slice(mask);
-    Backdrop { px: height, w, h, scale: 1 }.blur(bevel_radius(bevel), 3, line);
+    assert!(line.len() >= w.max(h) && mask.len() == height.len() && height.len() == w * h);
+    for (d, s) in height.iter_mut().zip(mask) {
+        *d = s & 0xff;
+    }
+    let radius = bevel_radius(bevel);
+    for _ in 0..3 {
+        for y in 0..h {
+            let row = &mut height[y * w..(y + 1) * w];
+            line[..w].copy_from_slice(row);
+            blur_line_gray(&line[..w], radius, |x, v| row[x] = v);
+        }
+        for x in 0..w {
+            for y in 0..h {
+                line[y] = height[y * w + x];
+            }
+            blur_line_gray(&line[..h], radius, |y, v| height[y * w + x] = v);
+        }
+    }
+}
+
+/// `blur_line` for one 8-bit channel held in the low byte.
+fn blur_line_gray(line: &[u32], radius: usize, mut put: impl FnMut(usize, u32)) {
+    let n = line.len() as isize;
+    let r = radius as isize;
+    let at = |i: isize| line[i.clamp(0, n - 1) as usize] as i32;
+    let mut sum = 0;
+    for i in -r..=r {
+        sum += at(i);
+    }
+    let inv = 65536 / (2 * r + 1) as i32; // fixed-point 1/window, as in blur_line
+    let out = |sum: i32| ((sum * inv + 32768) >> 16).clamp(0, 255) as u32;
+    // Where both window ends are in range no clamping is needed.
+    let (lo, hi) = (r.min(n), (n - r - 1).max(r.min(n)));
+    for x in 0..lo {
+        put(x as usize, out(sum));
+        sum += at(x + r + 1) - at(x - r);
+    }
+    for x in lo..hi {
+        put(x as usize, out(sum));
+        sum += line[(x + r + 1) as usize] as i32 - line[(x - r) as usize] as i32;
+    }
+    for x in hi..n {
+        put(x as usize, out(sum));
+        sum += at(x + r + 1) - at(x - r);
+    }
 }
 
 /// Soft shadow cast by a height field, offset by (dx, dy), onto `dst`.
@@ -405,24 +498,67 @@ pub fn lens(dst: &mut Canvas, region: Rect, mask: &[u32], height: &[u32], backdr
                 height[cy * rw + cx] & 0xff
             };
             // Fast path: fully covered and flat within the slope span.
-            if mask[i] & 0xff == 255 && [near(0, 2), near(4, 2), near(2, 0), near(2, 4), near(2, 2)].iter().all(|&v| v == 255) {
+            let flat = mask[i] & 0xff == 255
+                && if mx >= 2 && my >= 2 && mx + 2 < rw && my + 2 < rh {
+                let at = |j: usize| height[j] & 0xff == 255;
+                at(i - 2) && at(i + 2) && at(i - 2 * rw) && at(i + 2 * rw) && at(i)
+            } else {
+                [near(0, 2), near(4, 2), near(2, 0), near(2, 4), near(2, 2)].iter().all(|&v| v == 255)
+            };
+            if flat {
                 let color = shade(x16, y16, 0, 0, 0, backdrop, style);
                 dst.px[y * dst.w + x] = color;
                 continue;
+            }
+            // Every subsample's coverage reads the mask within one px of
+            // (mx, my) (edge clamping only pulls reads inward), so an empty
+            // 3x3 neighborhood means no coverage at all: nothing to draw.
+            if mask[i] & 0xff == 0 {
+                let (ya, yb) = (my.saturating_sub(1), (my + 1).min(rh - 1));
+                let (xa, xb) = (mx.saturating_sub(1), (mx + 1).min(rw - 1));
+                if (ya..=yb).all(|yy| mask[yy * rw + xa..=yy * rw + xb].iter().all(|&m| m & 0xff == 0)) {
+                    continue;
+                }
             }
 
             let (mut r, mut g, mut b, mut total) = (0i32, 0i32, 0i32, 0i32);
             for (ox, oy) in SUBSAMPLES {
                 let (px, py) = (mx as i32 * 256 + 128 + ox, my as i32 * 256 + 128 + oy);
-                let cov = plane_at(mask, rw, rh, px, py) >> 8; // 0..255
-                if cov == 0 {
-                    continue;
+                let (u, v) = (px - 128, py - 128);
+                // Every tap is a whole number of px from (u, v), so all share
+                // one set of bilinear weights. Away from the region edges no
+                // tap clamps, and this is exactly `plane_at`, minus the
+                // per-tap clamping and weight math.
+                let inside =
+                    u >= SPAN && v >= SPAN && u + SPAN < (rw as i32 - 1) * 256 && v + SPAN < (rh as i32 - 1) * 256;
+                let (cov, hr, hl, hd, hu, hc);
+                if inside {
+                    let (fx, fy) = (u & 255, v & 255);
+                    let (ix, iy) = ((u >> 8) as usize, (v >> 8) as usize);
+                    let bil = |plane: &[u32], x: usize, y: usize| {
+                        let p = |x: usize, y: usize| (plane[y * rw + x] & 0xff) as i32;
+                        let top = p(x, y) * (256 - fx) + p(x + 1, y) * fx;
+                        let bottom = p(x, y + 1) * (256 - fx) + p(x + 1, y + 1) * fx;
+                        (top * (256 - fy) + bottom * fy) >> 8
+                    };
+                    cov = bil(mask, ix, iy) >> 8;
+                    if cov == 0 {
+                        continue;
+                    }
+                    (hr, hl, hd, hu, hc) =
+                        (bil(height, ix + 2, iy), bil(height, ix - 2, iy), bil(height, ix, iy + 2), bil(height, ix, iy - 2), bil(height, ix, iy));
+                } else {
+                    cov = plane_at(mask, rw, rh, px, py) >> 8; // 0..255
+                    if cov == 0 {
+                        continue;
+                    }
+                    let h = |dx: i32, dy: i32| plane_at(height, rw, rh, px + dx, py + dy);
+                    (hr, hl, hd, hu, hc) = (h(SPAN, 0), h(-SPAN, 0), h(0, SPAN), h(0, -SPAN), h(0, 0));
                 }
-                let h = |dx: i32, dy: i32| plane_at(height, rw, rh, px + dx, py + dy);
                 // Uphill (inward) slope, scaled so the steepest bevel is ~256.
-                let nx = ((h(SPAN, 0) - h(-SPAN, 0)) * ramp / 4 >> 8).clamp(-256, 256);
-                let ny = ((h(0, SPAN) - h(0, -SPAN)) * ramp / 4 >> 8).clamp(-256, 256);
-                let edge = ((255 * 256 - h(0, 0)) * 2 >> 8).clamp(0, 256);
+                let nx = ((hr - hl) * ramp / 4 >> 8).clamp(-256, 256);
+                let ny = ((hd - hu) * ramp / 4 >> 8).clamp(-256, 256);
+                let edge = ((255 * 256 - hc) * 2 >> 8).clamp(0, 256);
                 let c = shade(x16 + ox / 16, y16 + oy / 16, nx, ny, edge, backdrop, style);
                 r += (c >> 16 & 0xff) as i32 * cov;
                 g += (c >> 8 & 0xff) as i32 * cov;

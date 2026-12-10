@@ -10,6 +10,9 @@
 #![allow(dead_code)]
 #![allow(clippy::precedence, clippy::needless_range_loop)]
 
+// The kernel modules name `alloc::` paths, as a no_std crate must.
+extern crate alloc;
+
 #[path = "../../../src/desktop.rs"]
 mod desktop;
 #[path = "../../../src/font.rs"]
