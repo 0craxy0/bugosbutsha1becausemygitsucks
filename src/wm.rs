@@ -234,8 +234,13 @@ impl Wm {
     /// Opens launcher entry `index` (see `desktop::APPS`) in a new window.
     fn open(&mut self, index: usize) {
         let id = self.next_id;
+        self.open_app(App::new(index, id));
+    }
+
+    /// Opens `app` in a new window (its id is `self.next_id`).
+    fn open_app(&mut self, app: App) {
+        let id = self.next_id;
         self.next_id += 1;
-        let app = App::new(index, id);
         let (ww, wh) = app.size();
         let (ww, wh) = (ww.min(self.w as i32 - 40), wh.min(self.h as i32 - 40));
         let k = (self.windows.len() % 6) as i32;
@@ -307,6 +312,12 @@ impl Wm {
                     w.stale = true;
                 }
                 self.open(index);
+            }
+            Action::Edit(file) => {
+                if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
+                    w.stale = true;
+                }
+                self.open_app(App::Notes(crate::apps::Notes::open(&file)));
             }
             Action::Close => self.close(id),
         }

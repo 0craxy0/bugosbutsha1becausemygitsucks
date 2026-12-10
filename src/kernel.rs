@@ -68,6 +68,7 @@ extern "sysv64" fn kernel_main(info: &'static BootInfo) -> ! {
     let mouse = ps2::init();
     kprintln!("ps/2: mouse {}", if mouse { "found" } else { "not found" });
     task::init();
+    crate::fs::init();
     let memory_mib = mem::frame_usage().1 / 256 + (info.heap_bytes >> 20) as u64;
     let mut wm = wm::Wm::new(info.framebuffer, memory_mib, mouse);
     arch::init_local_apic();

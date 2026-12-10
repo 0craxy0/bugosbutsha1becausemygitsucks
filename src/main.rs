@@ -11,6 +11,7 @@
 //! - `mem` + `heap`: frames, page tables, kernel heap.
 //! - `task`: processes, scheduler, ELF loader, system calls.
 //! - `ps2` + `keymap`, `rtc`, `serial`: devices; `acpi`: power off.
+//! - `fs`: the RAM disk.
 //! - `kernel`: entry, interrupt dispatch, panic screen.
 //! - `wm`, `apps`: window manager, compositor, built-in apps.
 //! - `gfx`, `font`, `desktop`: pure rendering (also built by tools/preview).
@@ -28,6 +29,7 @@ mod apps;
 mod arch;
 mod desktop;
 mod font;
+mod fs;
 mod gfx;
 mod heap;
 mod kernel;

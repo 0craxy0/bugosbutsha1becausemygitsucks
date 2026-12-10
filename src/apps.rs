@@ -1,5 +1,5 @@
-//! Built-in apps: Terminal (shell + user programs), Notes (in-RAM text),
-//! System monitor. They draw into their window's buffer and react to keys;
+//! Built-in apps: Terminal (shell + user programs), Notes (an editor for
+//! RAM-disk files), System monitor. They draw into their window's buffer and react to keys;
 //! the window manager owns everything else.
 
 use alloc::string::String;
@@ -11,12 +11,14 @@ use crate::font::UI;
 use crate::gfx::{self, Canvas, Rect, WHITE};
 use crate::keymap::{Key, KeyEvent};
 use crate::task::{self, State};
-use crate::{arch, mem, programs, rtc, wm};
+use crate::{arch, fs, mem, programs, rtc, wm};
 
 pub enum Action {
     None,
     Redraw,
     Open(usize),
+    /// Open Notes on this RAM-disk file.
+    Edit(String),
     Close,
 }
 
@@ -29,7 +31,7 @@ pub enum App {
 impl App {
     pub fn new(index: usize, window: usize) -> Self {
         match index {
-            1 => App::Notes(Notes { text: String::new() }),
+            1 => App::Notes(Notes::open("notes.txt")),
             2 => App::Monitor(Monitor::new()),
             _ => App::Terminal(Terminal::new(window)),
         }
@@ -38,7 +40,7 @@ impl App {
     pub fn title(&self) -> &str {
         match self {
             App::Terminal(t) => t.title(),
-            App::Notes(_) => APPS[1],
+            App::Notes(n) => &n.title,
             App::Monitor(_) => APPS[2],
         }
     }
@@ -54,7 +56,7 @@ impl App {
     pub fn draw(&mut self, c: &mut Canvas, area: Rect, focused: bool) {
         match self {
             App::Terminal(t) => t.draw(c, area, focused),
-            App::Notes(n) => draw_text(c, area, n.text.as_bytes(), focused),
+            App::Notes(n) => n.draw(c, area, focused),
             App::Monitor(m) => m.draw(c, area),
         }
     }
@@ -175,15 +177,6 @@ fn draw_lines(c: &mut Canvas, area: Rect, lines: &[&[u8]], scroll: &mut usize) -
 
 fn caret(c: &mut Canvas, (x, y): (i32, i32)) {
     gfx::fill(c, gfx::RRect::new(Rect::new(x + 1, y + 1, 2, UI.height as i32 - 1), 1), WHITE, WHITE, 200);
-}
-
-/// Text split at '\n', drawn with an optional caret at the end.
-fn draw_text(c: &mut Canvas, area: Rect, text: &[u8], caret_on: bool) {
-    let lines: Vec<&[u8]> = text.split(|&b| b == b'\n').collect();
-    let end = draw_lines(c, area, &lines, &mut 0);
-    if caret_on {
-        caret(c, end);
-    }
 }
 
 // ---------------------------------------------------------------- terminal
@@ -380,14 +373,63 @@ impl Terminal {
                  date\tdate and time\nuptime\ttime since boot\nmem\tmemory use\nps\tprocesses\n\
                  programs\tprograms you can run\nrun NAME\tstart a program (or just type NAME)\n\
                  kill PID\tstop a process (Ctrl+C stops the one running here)\n\
-                 open APP\topen terminal, notes or monitor (also F1-F3)\nreboot, shutdown\n",
+                 open APP\topen terminal, notes or monitor (also F1-F3)\n\
+                 ls\tfiles on the RAM disk\ncat FILE\tprint a file\nrm FILE\tdelete a file\n\
+                 echo TEXT > FILE\twrite a file (>> appends)\nnotes FILE\tedit a file in Notes\n\
+                 reboot, shutdown\n",
             ),
             "clear" => {
                 self.lines.clear();
                 self.lines.push(String::new());
             }
-            "echo" => {
-                let _ = writeln!(out, "{arg}");
+            "echo" => match arg.split_once('>') {
+                Some((text, target)) => {
+                    let (append, name) = match target.strip_prefix('>') {
+                        Some(rest) => (true, rest.trim()),
+                        None => (false, target.trim()),
+                    };
+                    let mut data = String::from(text.trim_end());
+                    data.push('\n');
+                    if let Err(e) = fs::write(name, data.as_bytes(), append) {
+                        let _ = writeln!(out, "echo: {e}");
+                    }
+                }
+                None => {
+                    let _ = writeln!(out, "{arg}");
+                }
+            },
+            "ls" => {
+                let files = fs::list();
+                if files.is_empty() {
+                    out.push_str("The RAM disk is empty.\n");
+                }
+                for (name, size) in files {
+                    let _ = writeln!(out, "{name}\t{size} bytes");
+                }
+            }
+            "cat" => match fs::read(arg) {
+                Some(data) => {
+                    out.push_str(&String::from_utf8_lossy(&data));
+                    if !data.ends_with(b"\n") && !data.is_empty() {
+                        out.push('\n');
+                    }
+                }
+                None => {
+                    let _ = writeln!(out, "cat: no file '{arg}'. Try ls.");
+                }
+            },
+            "rm" => {
+                if !fs::remove(arg) {
+                    let _ = writeln!(out, "rm: no file '{arg}'");
+                }
+            }
+            "notes" | "edit" => {
+                let name = if arg.is_empty() { "notes.txt" } else { arg };
+                if fs::valid_name(name) {
+                    action = Action::Edit(String::from(name));
+                } else {
+                    out.push_str("notes: file names use 1-32 letters, digits, '.', '_' or '-'\n");
+                }
             }
             "date" => match rtc::now() {
                 Some(t) => {
@@ -484,23 +526,135 @@ fn state_name(s: State) -> &'static str {
 
 // ---------------------------------------------------------------- notes
 
+/// A small text editor over one RAM-disk file. ASCII only, so byte
+/// offsets are character offsets.
 pub struct Notes {
-    text: String,
+    text: Vec<u8>,
+    caret: usize,
+    /// First visual row shown (scrolls to keep the caret visible).
+    top: usize,
+    file: String,
+    edited: bool,
+    title: String,
 }
 
 impl Notes {
+    pub fn open(file: &str) -> Self {
+        let text = fs::read(file).unwrap_or_default();
+        let mut n = Self { caret: text.len(), text, top: 0, file: String::from(file), edited: false, title: String::new() };
+        n.set_title();
+        n
+    }
+
+    fn set_title(&mut self) {
+        self.title = alloc::format!("Notes: {}{}", self.file, if self.edited { " (edited, Ctrl+S saves)" } else { "" });
+    }
+
+    fn line_start(&self, at: usize) -> usize {
+        self.text[..at].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1)
+    }
+
+    fn line_end(&self, at: usize) -> usize {
+        self.text[at..].iter().position(|&b| b == b'\n').map_or(self.text.len(), |i| at + i)
+    }
+
     fn key(&mut self, ev: KeyEvent) -> Action {
+        let before = (self.text.len(), self.caret);
+        let mut changed = false;
         match ev.key {
-            Key::Char(ch) if !ev.ctrl && self.text.len() < 64 * 1024 => self.text.push(ch as char),
-            Key::Enter => self.text.push('\n'),
-            Key::Tab => self.text.push('\t'),
-            Key::Backspace => {
-                self.text.pop();
+            Key::Char(b's') if ev.ctrl => {
+                return match fs::write(&self.file, &self.text, false) {
+                    Ok(()) => {
+                        self.edited = false;
+                        self.set_title();
+                        Action::Redraw
+                    }
+                    Err(_) => Action::None,
+                };
+            }
+            Key::Char(ch) if !ev.ctrl => changed = self.insert(ch),
+            Key::Enter => changed = self.insert(b'\n'),
+            Key::Tab => changed = self.insert(b'\t'),
+            Key::Backspace if self.caret > 0 => {
+                self.caret -= 1;
+                self.text.remove(self.caret);
+                changed = true;
+            }
+            Key::Delete if self.caret < self.text.len() => {
+                self.text.remove(self.caret);
+                changed = true;
+            }
+            Key::Left => self.caret = self.caret.saturating_sub(1),
+            Key::Right => self.caret = (self.caret + 1).min(self.text.len()),
+            Key::Home => self.caret = self.line_start(self.caret),
+            Key::End => self.caret = self.line_end(self.caret),
+            Key::Up | Key::Down => {
+                let start = self.line_start(self.caret);
+                let column = self.caret - start;
+                let target = if ev.key == Key::Up {
+                    if start == 0 {
+                        return Action::None;
+                    }
+                    self.line_start(start - 1)
+                } else {
+                    let end = self.line_end(self.caret);
+                    if end == self.text.len() {
+                        return Action::None;
+                    }
+                    end + 1
+                };
+                self.caret = (target + column).min(self.line_end(target));
             }
             _ => return Action::None,
         }
-        Action::Redraw
+        if changed && !self.edited {
+            self.edited = true;
+            self.set_title();
+        }
+        if before == (self.text.len(), self.caret) && !changed { Action::None } else { Action::Redraw }
     }
+
+    fn insert(&mut self, ch: u8) -> bool {
+        if self.text.len() >= fs::MAX_FILE {
+            return false;
+        }
+        self.text.insert(self.caret, ch);
+        self.caret += 1;
+        true
+    }
+
+    fn draw(&mut self, c: &mut Canvas, area: Rect, focused: bool) {
+        let max_w = area.w - 2 * PAD;
+        // Visual rows as byte ranges of `text`.
+        let mut rows: Vec<(usize, usize)> = Vec::new();
+        let mut start = 0;
+        for line in self.text.split(|&b| b == b'\n') {
+            for (s, e) in wrap(line, max_w) {
+                rows.push((start + s, start + e));
+            }
+            start += line.len() + 1;
+        }
+        let caret_row = rows.iter().rposition(|&(s, _)| s <= self.caret).unwrap_or(0);
+        let fit = rows_fit(area);
+        if caret_row < self.top {
+            self.top = caret_row;
+        } else if caret_row >= self.top + fit {
+            self.top = caret_row + 1 - fit;
+        }
+        for (i, &(s, e)) in rows.iter().enumerate().skip(self.top).take(fit) {
+            let y = area.y + PAD + (i - self.top) as i32 * LEADING;
+            draw_row(c, area.x + PAD, y, &self.text[s..e], 225);
+            if focused && i == caret_row {
+                let x = area.x + PAD + measure(&self.text[s..self.caret.min(e)]);
+                caret(c, (x, y));
+            }
+        }
+    }
+}
+
+/// Width `draw_row` would give `row`.
+fn measure(row: &[u8]) -> i32 {
+    row.iter().fold(0, |x, &ch| if ch == b'\t' { x + TAB - x % TAB } else { x + glyph_w(ch) })
 }
 
 // ---------------------------------------------------------------- monitor

@@ -16,6 +16,8 @@ pub enum Key {
     Delete,
     PageUp,
     PageDown,
+    Home,
+    End,
     F(u8),
 }
 
@@ -79,6 +81,8 @@ impl Keyboard {
             (true, 0x53) => Key::Delete,
             (true, 0x49) => Key::PageUp,
             (true, 0x51) => Key::PageDown,
+            (true, 0x47) => Key::Home,
+            (true, 0x4f) => Key::End,
             (true, 0x1c) | (false, 0x1c) => Key::Enter,
             (true, 0x35) => Key::Char(b'/'),
             (true, _) => return None,

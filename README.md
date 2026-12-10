@@ -27,10 +27,14 @@ built-in apps.
 - **Desktop**: the glass clock over water caustics, now with a launcher in
   the frosted lens, windows you can drag, focus and close, and a cursor.
 - **Apps**:
-  - **Terminal**: `help`, `clear`, `echo`, `date`, `uptime`, `mem`, `ps`,
-    `programs`, `run NAME` (or just `NAME`), `kill PID`, `open APP`,
-    `reboot`, `shutdown`. Ctrl+C stops the running program.
-  - **Notes**: a scratch pad (kept in memory only).
+  - **Terminal**: `help`, `clear`, `echo` (with `> FILE` / `>> FILE`),
+    `date`, `uptime`, `mem`, `ps`, `programs`, `run NAME` (or just `NAME`),
+    `kill PID`, `open APP`, `ls`, `cat`, `rm`, `notes FILE`, `reboot`,
+    `shutdown`. Ctrl+C stops the running program, Up/Down recall commands,
+    PageUp/PageDown scroll back.
+  - **Notes**: a text editor for RAM-disk files (arrows, Home/End, Delete;
+    Ctrl+S saves). F2 opens `notes.txt`.
+- **RAM disk**: a flat directory of files in memory (lost at power-off).
   - **System monitor**: uptime, memory, CPU use per process.
 - **Programs** (`user/src/bin`): `hello`, `ask`, `countdown`, `primes` (runs
   until Ctrl+C, to show preemption) and `crash` (shows memory protection).
@@ -39,7 +43,7 @@ built-in apps.
 previous, firmware-only desktop did boot in VirtualBox).
 
 **Not implemented:** disks and files, networking, USB input (PS/2 only),
-SMP, sound, saving notes.
+SMP, sound, files that survive a reboot.
 
 Keys: **F1** Terminal, **F2** Notes, **F3** System monitor, **Alt+F4** closes
 the focused window. Click the launcher entries, drag windows by their title
@@ -182,6 +186,7 @@ builds (`cargo run` without `--release`) also check internal assertions.
 | `src/ps2.rs`, `src/keymap.rs` | PS/2 controller; scancode and mouse decoding |
 | `src/rtc.rs`, `src/serial.rs` | Real-time clock; COM1 log |
 | `src/acpi.rs` | ACPI table walk for power-off |
+| `src/fs.rs` | RAM disk |
 | `src/wm.rs` | Window manager and compositor (the kernel's UI loop) |
 | `src/apps.rs` | Terminal, Notes, System monitor |
 | `src/programs.rs` | Table of embedded user programs |
@@ -202,7 +207,7 @@ builds (`cargo run` without `--release`) also check internal assertions.
 - Shutdown reads `\_S5` by byte pattern, not with an AML interpreter; unusual
   firmware may encode it differently, and then BarOS falls back to the
   QEMU/VirtualBox ports. Reboot uses the keyboard controller.
-- Programs are embedded at build time; there is no file system.
+- Programs are embedded at build time; files live only in RAM.
 
 ## Fonts
 
