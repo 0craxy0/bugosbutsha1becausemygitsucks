@@ -492,19 +492,22 @@ impl Terminal {
             "exit" => action = Action::Close,
             "reboot" => arch::reboot(),
             "shutdown" => crate::acpi::power_off(),
-            "run" => self.start(arg, &mut out),
-            name => self.start(name, &mut out),
+            "run" => {
+                let (name, args) = arg.split_once(' ').map_or((arg, ""), |(n, a)| (n, a.trim()));
+                self.start(name, args, &mut out);
+            }
+            name => self.start(name, arg, &mut out),
         }
         self.print(&out);
         action
     }
 
-    fn start(&mut self, name: &str, out: &mut String) {
+    fn start(&mut self, name: &str, args: &str, out: &mut String) {
         let Some(p) = programs::find(name) else {
             let _ = writeln!(out, "{name}: command not found. Type help, or programs.");
             return;
         };
-        match task::spawn(p.name, p.elf, self.window) {
+        match task::spawn(p.name, p.elf, self.window, args) {
             Ok(pid) => {
                 self.foreground = Some((pid, p.name));
                 self.set_title();

@@ -1,8 +1,8 @@
 //! BarOS user runtime: system-call wrappers and an entry-point macro.
 //!
 //! System-call ABI (must match the kernel's `task.rs`):
-//! `int 0x80` with the call number in rax and arguments in rdi, rsi;
-//! the result comes back in rax. Pointers must point into the program's
+//! `int 0x80` with the call number in rax and arguments in rdi, rsi, rdx,
+//! r10; the result comes back in rax (u64::MAX means the call failed). Pointers must point into the program's
 //! own memory; the kernel rejects anything else.
 
 #![no_std]
@@ -17,13 +17,46 @@ pub const SYS_YIELD: u64 = 3;
 pub const SYS_SLEEP: u64 = 4;
 pub const SYS_UPTIME: u64 = 5;
 pub const SYS_PID: u64 = 6;
+pub const SYS_ARGS: u64 = 7;
+pub const SYS_READ_FILE: u64 = 8;
+pub const SYS_WRITE_FILE: u64 = 9;
 
 #[inline]
 fn syscall(n: u64, a: u64, b: u64) -> u64 {
+    syscall4(n, a, b, 0, 0)
+}
+
+#[inline]
+fn syscall4(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
     let ret;
     // SAFETY: the kernel's int 0x80 handler preserves every register except rax.
-    unsafe { asm!("int 0x80", inlateout("rax") n => ret, in("rdi") a, in("rsi") b, options(nostack)) };
+    unsafe {
+        asm!("int 0x80", inlateout("rax") n => ret, in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d, options(nostack))
+    };
     ret
+}
+
+/// Command-line arguments: everything typed after the program name
+/// (at most 256 bytes; the terminal only passes ASCII).
+pub fn args() -> &'static str {
+    static mut BUF: [u8; 256] = [0; 256];
+    // SAFETY: single-threaded program; BUF is only written here, before any reader.
+    let buf = unsafe { &mut *core::ptr::addr_of_mut!(BUF) };
+    let n = syscall(SYS_ARGS, buf.as_mut_ptr() as u64, buf.len() as u64);
+    let n = if n == u64::MAX { 0 } else { (n as usize).min(buf.len()) };
+    core::str::from_utf8(&buf[..n]).unwrap_or("")
+}
+
+/// Reads RAM-disk file `name` into `buf`. Returns the file's full size
+/// (which may exceed `buf.len()`; only `buf.len()` bytes are copied).
+pub fn read_file(name: &str, buf: &mut [u8]) -> Option<usize> {
+    let r = syscall4(SYS_READ_FILE, name.as_ptr() as u64, name.len() as u64, buf.as_mut_ptr() as u64, buf.len() as u64);
+    (r != u64::MAX).then_some(r as usize)
+}
+
+/// Creates or replaces RAM-disk file `name`.
+pub fn write_file(name: &str, data: &[u8]) -> bool {
+    syscall4(SYS_WRITE_FILE, name.as_ptr() as u64, name.len() as u64, data.as_ptr() as u64, data.len() as u64) == 0
 }
 
 pub fn exit(code: i32) -> ! {

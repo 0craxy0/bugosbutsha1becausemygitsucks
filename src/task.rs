@@ -12,6 +12,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -52,6 +53,8 @@ pub struct Task {
     pub cpu_ticks: u64,
     /// Window of the terminal that started it.
     pub owner: usize,
+    /// Command-line arguments (everything after the program name).
+    args: String,
 }
 
 impl Task {
@@ -66,6 +69,24 @@ impl Task {
     fn user_range_ok(&self, ptr: u64, len: u64) -> bool {
         let Some(end) = ptr.checked_add(len) else { return false };
         len == 0 || self.extents.iter().any(|&(s, e)| s <= ptr && end <= e)
+    }
+
+    /// The task's memory [ptr, ptr+len) as a slice, if it is all mapped user memory.
+    /// Only valid while this task's address space is the live CR3 (in its syscalls).
+    fn user_bytes(&self, ptr: u64, len: u64) -> Option<&'static [u8]> {
+        // SAFETY: checked to lie in this task's mapped user pages.
+        self.user_range_ok(ptr, len).then(|| unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) })
+    }
+
+    /// Copies `data` (truncated to `len`) into the task's buffer at `ptr`.
+    fn copy_out(&self, ptr: u64, len: u64, data: &[u8]) -> Option<()> {
+        let n = data.len().min(len as usize);
+        if !self.user_range_ok(ptr, n as u64) {
+            return None;
+        }
+        // SAFETY: as `user_bytes`; user pages are always writable.
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, n) };
+        Some(())
     }
 }
 
@@ -98,6 +119,7 @@ pub fn init() {
             input: VecDeque::new(),
             cpu_ticks: 0,
             owner: usize::MAX,
+            args: String::new(),
         });
     });
 }
@@ -171,7 +193,7 @@ impl Scheduler {
     /// Runs system call `frame.rax` for the current task. Returns true if the
     /// caller must switch tasks (the task yielded, slept or exited).
     pub fn syscall(&mut self, frame: &mut Frame) -> bool {
-        let (a, b) = (frame.rdi, frame.rsi);
+        let (a, b, c, d) = (frame.rdi, frame.rsi, frame.rdx, frame.r10);
         let ticks = self.ticks;
         let pid = self.cur().pid;
         let t = self.cur();
@@ -206,6 +228,26 @@ impl Scheduler {
             }
             5 => (ticks * arch::MS_PER_TICK, false),
             6 => (pid, false),
+            7 => match t.copy_out(a, b, t.args.as_bytes()) {
+                Some(()) => (t.args.len() as u64, false),
+                None => (u64::MAX, false),
+            },
+            8 => {
+                // read_file(name, name_len, buf, buf_len) -> file size
+                let file = t.user_bytes(a, b).and_then(|n| core::str::from_utf8(n).ok()).and_then(crate::fs::read);
+                match file {
+                    Some(data) if t.copy_out(c, d, &data).is_some() => (data.len() as u64, false),
+                    _ => (u64::MAX, false),
+                }
+            }
+            9 => {
+                // write_file(name, name_len, data, data_len)
+                let name = t.user_bytes(a, b).and_then(|n| core::str::from_utf8(n).ok());
+                match (name, t.user_bytes(c, d)) {
+                    (Some(name), Some(data)) if crate::fs::write(name, data, false).is_ok() => (0, false),
+                    _ => (u64::MAX, false),
+                }
+            }
             _ => (u64::MAX, false),
         };
         frame.rax = ret;
@@ -216,7 +258,7 @@ impl Scheduler {
 // ---------------------------------------------------------------- spawning
 
 /// Loads `elf` as a new ring-3 process owned by terminal window `owner`.
-pub fn spawn(name: &'static str, elf: &[u8], owner: usize) -> Result<u64, &'static str> {
+pub fn spawn(name: &'static str, elf: &[u8], owner: usize, args: &str) -> Result<u64, &'static str> {
     let mut space = AddressSpace::new().ok_or("out of memory")?;
     let mut extents = Vec::new();
     let entry = load_elf(elf, &mut space, &mut extents)?;
@@ -256,6 +298,7 @@ pub fn spawn(name: &'static str, elf: &[u8], owner: usize) -> Result<u64, &'stat
             input: VecDeque::new(),
             cpu_ticks: 0,
             owner,
+            args: String::from(args),
         });
         pid
     }))
