@@ -73,16 +73,25 @@ Keep the owner's rules above; they are permanent.
 - They said "make it an actual functioning OS", "all of them" (kernel, terminal,
   windows/apps, processes), then "don't stop, find more work, don't ask me".
 
-### State (0.3.0, verified in QEMU 8 + OVMF, TCG, 1920x1200)
-- Done and booted: ExitBootServices, kernel core, paging, heap, PS/2 kbd+mouse,
-  RTC, serial log, scheduler + ring-3 ELF programs + int 0x80 syscalls, WM with
-  frosted windows (drag/focus/close/Alt+F4), launcher clicks, Terminal/Notes/
-  System monitor, Ctrl+C, segfault isolation. `cargo clippy --release` clean;
-  `cd tools/preview && cargo test`: 13 pass (heap, keymap, gfx, desktop).
+### State (0.3.0, verified in QEMU 8 + OVMF, TCG, 1920x1200 and 800x600)
+- Done and booted: ExitBootServices, kernel core, paging, heap, PS/2 kbd+mouse
+  (wheel via IntelliMouse), RTC, serial log, ACPI S5 shutdown (pc + q35), reboot,
+  scheduler + ring-3 ELF programs + int 0x80 syscalls 0-9 (incl. args, read/write
+  file), RAM disk, WM with frosted windows (drag/focus/close, Alt+Tab, Alt+F4),
+  launcher clicks + hover, Terminal (history, scrollback, wheel), Notes editor,
+  System monitor with CPU %, Ctrl+C, segfault isolation. Programs: hello, ask,
+  countdown, primes, crash, yes, wc. `cargo clippy --release` clean;
+  `cd tools/preview && cargo test`: 14 pass.
 - **Not verified in VirtualBox** with the new kernel. Risks there: PS/2 mouse
   needs `--mouse ps2`; NEM is slow (old desktop paint took ~1.3 s), the compositor
   copies whole windows on every move; VMSVGA framebuffer format should be BGR.
-- Not done: disks/files, USB, SMP, ACPI shutdown, terminal history/scrollback keys.
+- Open review items: stray non-PIC vectors get no EOI and the IOAPIC is not
+  masked (only LAPIC virtual-wire); no guard pages or IST stacks (kernel stack
+  overflow = silent corruption); CR0.EM/CR4.OSFXSR left as firmware set them;
+  `arch::power_off` fallback pokes emulator ports on real hardware.
+- Not done: disk drivers / persistent files (writing to a real disk needs the
+  owner's go-ahead), USB, SMP, networking, window resize, pipes.
+- QEMU monitor `mouse_move 0 0 N`: N>0 is wheel UP (scroll back).
 
 ### Hard-won facts (don't rediscover these)
 - VirtualBox "Other/Unknown" is 32-bit -> 32-bit UEFI can't run BOOTX64.EFI. Use
