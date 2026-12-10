@@ -172,6 +172,39 @@ The firmware path differs per system (`edk2-x86_64-code.fd` on Windows
 installs of QEMU). The kernel logs boot steps and process exits to COM1, which
 `-serial stdio` shows in the terminal.
 
+## Run in a web browser
+
+`web/` holds **baremu**, an x86-64 PC emulator written in Rust that runs the
+real `baros.efi` in a browser (WebAssembly) or natively. It is not a
+re-creation of BarOS: it interprets the kernel's machine code instruction by
+instruction. What it emulates:
+
+- CPU: 64-bit long mode, rings 0 and 3, 4-level paging with a TLB, IDT
+  interrupts and exceptions, the integer instruction set (BarOS is soft-float).
+- Devices: 8259 PICs, PIT, i8042 keyboard and IntelliMouse, CMOS clock, COM1,
+  the QEMU/VirtualBox power and reset ports.
+- Firmware: a small UEFI stand-in that loads the PE image and answers the
+  boot services BarOS calls (GOP, memory map, ExitBootServices, ...).
+
+```sh
+web/build.sh                              # kernel + wasm -> build/web/
+python3 -m http.server -d build/web 8000  # then open http://localhost:8000
+```
+
+Mouse, keyboard and touch work (tap = click, drag = drag, two fingers = wheel);
+the page has an on-screen key row for iPad. Boot takes 15-20 s in a browser
+(about 750M instructions; most of it is the kernel painting its wallpaper).
+Interpreter speed is about 60 MIPS in Chrome, 90 natively.
+
+Testing tools in `web/emu`:
+
+- `cargo run --release --bin headless -- baros.efi out.ppm 30 script.txt`
+  boots without a browser, replays typed keys and mouse actions from the
+  script, prints the serial log and saves the last frame.
+- `cargo run --release --bin difftest -- dis.txt` runs every instruction
+  found in an `objdump -d -M intel` listing on the host CPU and in the
+  emulator with random inputs, and reports any difference.
+
 ## Preview and tests on the host
 
 ```powershell

@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BarOS in the browser</title>
+<meta name="claude:search" content="A PC emulator running in the browser that boots the real BarOS kernel binary, a hobby x86-64 UEFI operating system written in Rust. You watch it boot, then use its desktop, terminal and apps with a mouse, a keyboard or touch. It looks like a dark workbench holding one glowing monitor, with a strip of keys underneath. Also called a virtual machine, web emulator or OS demo.">
+<style>
+/* VOICE: a quiet workbench; the machine is the subject, everything else steps back.
+   IDEA: a monitor sitting on a bench, with a tray of spare keys below it.
+   PICTURE: the emulated screen itself, as large as the viewport allows.
+   COLOUR and TYPE: BarOS's own teal glow (#1fb5b0) on near-black slate; IBM Plex Sans + Plex Mono.
+   LAYOUT: screen on top (fills width, 4:3), key tray and status underneath; log in a drawer. */
+@import url("https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;600&display=swap");
+:root{color-scheme:dark;--bg:#0b1214;--panel:#121d20;--line:#22343a;--ink:#d9ecea;--dim:#88a5a2;--teal:#1fb5b0;--hot:#f2c14e}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:radial-gradient(120% 80% at 50% 0%,#14262a 0%,var(--bg) 60%);color:var(--ink);font:15px/1.45 "IBM Plex Sans",system-ui,sans-serif;overflow-x:clip;-webkit-tap-highlight-color:transparent}
+main{max-width:1240px;margin:0 auto;padding:12px max(2vw,8px) 20px;display:grid;gap:10px}
+header{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}
+h1{font-size:20px;margin:0;font-weight:600;letter-spacing:.01em}
+header p{margin:0;color:var(--dim);font-size:14px}
+.bezel{position:relative;background:#050909;border:1px solid var(--line);border-radius:14px;padding:clamp(6px,1.2vw,14px);box-shadow:0 30px 80px -30px #000,0 0 0 1px #0007 inset}
+.screen{position:relative;width:100%;aspect-ratio:4/3;max-height:calc(100vh - 190px);margin:0 auto;background:#000;border-radius:6px;overflow:hidden}
+canvas{display:block;width:100%;height:100%;touch-action:none;cursor:none;outline:none}
+.overlay{position:absolute;inset:0;display:grid;place-content:center;justify-items:center;gap:14px;text-align:center;padding:24px;background:#050909e6;font-family:"IBM Plex Mono",monospace}
+.overlay[hidden]{display:none}
+.overlay h2{margin:0;font:500 18px/1.3 "IBM Plex Mono",monospace;color:var(--teal)}
+.overlay p{margin:0;color:var(--dim);max-width:46ch;font-size:14px}
+.bar{height:4px;width:min(320px,70vw);background:#1b2b2f;border-radius:4px;overflow:hidden}
+.bar i{display:block;height:100%;width:0;background:var(--teal);transition:width .3s}
+.tray{display:flex;flex-wrap:wrap;gap:6px}
+button,select{font:500 14px "IBM Plex Mono",monospace;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:8px;min-height:44px;min-width:44px;padding:0 12px;cursor:pointer;touch-action:manipulation}
+button:active,button.on{background:#1b3a3c;border-color:var(--teal);color:#fff}
+button:focus-visible,select:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+.big{background:var(--teal);color:#031312;border-color:var(--teal);font-weight:600}
+.status{display:flex;flex-wrap:wrap;gap:6px 18px;color:var(--dim);font:13px "IBM Plex Mono",monospace}
+.status b{color:var(--ink);font-weight:500}
+details{border:1px solid var(--line);border-radius:10px;background:var(--panel)}
+summary{padding:10px 14px;cursor:pointer;color:var(--dim);font:13px "IBM Plex Mono",monospace}
+pre{margin:0;padding:0 14px 14px;max-height:260px;overflow:auto;font:12.5px/1.5 "IBM Plex Mono",monospace;color:#9fd8d3;white-space:pre-wrap;overflow-wrap:anywhere}
+.help{color:var(--dim);font-size:14px;margin:0}
+#kbd{position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;font-size:16px}
+@media(max-width:600px){h1{font-size:18px}button{padding:0 9px}}
+@media(prefers-reduced-motion:reduce){.bar i{transition:none}}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>BarOS, booting for real</h1>
+    <p>An x86-64 PC emulated in WebAssembly, running the actual <code>baros.efi</code> kernel.</p>
+  </header>
+
+  <div class="bezel">
+    <div class="screen">
+      <canvas id="screen" width="1024" height="768" tabindex="0" aria-label="BarOS screen"></canvas>
+      <div class="overlay" id="ov">
+        <h2 id="ovTitle">Power is off</h2>
+        <p id="ovText">Pick a screen size and press Power. The first boot takes a while: the kernel paints its own wallpaper, pixel by pixel, on an emulated CPU.</p>
+        <div class="bar" id="bar" hidden><i id="barFill"></i></div>
+        <div class="tray" id="ovButtons">
+          <select id="res" aria-label="Screen size">
+            <option value="1024x768">1024 × 768</option>
+            <option value="800x600">800 × 600 (boots faster)</option>
+          </select>
+          <button class="big" id="power">Power on</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="tray" id="keys" aria-label="Special keys">
+    <button data-k="kbd">⌨ Keyboard</button>
+    <button data-k="ctrl" id="ctrl">Ctrl</button>
+    <button data-k="alt" id="alt">Alt</button>
+    <button data-k="Escape">Esc</button>
+    <button data-k="Tab">Tab</button>
+    <button data-k="ArrowLeft" aria-label="Left">←</button>
+    <button data-k="ArrowUp" aria-label="Up">↑</button>
+    <button data-k="ArrowDown" aria-label="Down">↓</button>
+    <button data-k="ArrowRight" aria-label="Right">→</button>
+    <button data-k="F1">F1</button><button data-k="F2">F2</button><button data-k="F3">F3</button>
+    <button data-k="F4">F4</button><button data-k="F5">F5</button><button data-k="F6">F6</button>
+    <button data-k="combo:ControlLeft+KeyC">Ctrl+C</button>
+    <button data-k="combo:AltLeft+Tab">Alt+Tab</button>
+    <button data-k="combo:AltLeft+F4">Alt+F4</button>
+    <button data-k="reset">Reset</button>
+  </div>
+
+  <div class="status" aria-live="polite">
+    <span>state <b id="sState">off</b></span>
+    <span>speed <b id="sMips">–</b></span>
+    <span>executed <b id="sInsns">–</b></span>
+  </div>
+
+  <p class="help">Touch: tap to click, drag to drag, two fingers up or down to scroll. Mouse and a hardware keyboard work directly once you tap the screen. In the terminal try <code>help</code>, <code>life</code>, <code>paint</code> or <code>hello BarOS | wc</code>.</p>
+
+  <details id="logBox">
+    <summary>Serial console (COM1): the kernel's own log</summary>
+    <pre id="log"></pre>
+  </details>
+</main>
+<textarea id="kbd" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="Keyboard input"></textarea>
+
+<script>
+{
+const $ = id => document.getElementById(id);
+const cv = $('screen'), ctx = cv.getContext('2d', { alpha: false });
+const SC = {Escape:1,Digit1:2,Digit2:3,Digit3:4,Digit4:5,Digit5:6,Digit6:7,Digit7:8,Digit8:9,Digit9:10,Digit0:11,Minus:12,Equal:13,Backspace:14,Tab:15,
+  KeyQ:16,KeyW:17,KeyE:18,KeyR:19,KeyT:20,KeyY:21,KeyU:22,KeyI:23,KeyO:24,KeyP:25,BracketLeft:26,BracketRight:27,Enter:28,ControlLeft:29,
+  KeyA:30,KeyS:31,KeyD:32,KeyF:33,KeyG:34,KeyH:35,KeyJ:36,KeyK:37,KeyL:38,Semicolon:39,Quote:40,Backquote:41,ShiftLeft:42,Backslash:43,
+  KeyZ:44,KeyX:45,KeyC:46,KeyV:47,KeyB:48,KeyN:49,KeyM:50,Comma:51,Period:52,Slash:53,ShiftRight:54,NumpadMultiply:55,AltLeft:56,Space:57,CapsLock:58,
+  F1:59,F2:60,F3:61,F4:62,F5:63,F6:64,F7:65,F8:66,F9:67,F10:68,F11:87,F12:88};
+const EXT = {ControlRight:0x1d,AltRight:0x38,ArrowUp:0x48,ArrowDown:0x50,ArrowLeft:0x4b,ArrowRight:0x4d,Delete:0x53,Home:0x47,End:0x4f,
+  PageUp:0x49,PageDown:0x51,Insert:0x52,NumpadEnter:0x1c,NumpadDivide:0x35,MetaLeft:0x1d,MetaRight:0x1d};
+// Characters typed on a touch keyboard -> [code, shift]
+const CH = {};
+[['1234567890-=','!@#$%^&*()_+',['Digit1','Digit2','Digit3','Digit4','Digit5','Digit6','Digit7','Digit8','Digit9','Digit0','Minus','Equal']],
+ ['qwertyuiop[]','QWERTYUIOP{}',['KeyQ','KeyW','KeyE','KeyR','KeyT','KeyY','KeyU','KeyI','KeyO','KeyP','BracketLeft','BracketRight']],
+ ["asdfghjkl;'`",'ASDFGHJKL:"~',['KeyA','KeyS','KeyD','KeyF','KeyG','KeyH','KeyJ','KeyK','KeyL','Semicolon','Quote','Backquote']],
+ ['zxcvbnm,./\\','ZXCVBNM<>?|',['KeyZ','KeyX','KeyC','KeyV','KeyB','KeyN','KeyM','Comma','Period','Slash','Backslash']]]
+ .forEach(([a,b,codes]) => codes.forEach((c,i) => { CH[a[i]] = [c,false]; CH[b[i]] = [c,true]; }));
+CH[' '] = ['Space',false]; CH['\n'] = ['Enter',false];
+Object.assign(CH, {'‘':['Quote',false],'’':['Quote',false],'“':['Quote',true],'”':['Quote',true]});
+
+let E = null, wasmBytes = null, efiBytes = null, W = 1024, H = 768, img = null;
+let running = false, lastState = -1, curX = 0, curY = 0, synced = false, btns = 0;
+let busy = 0, resets = [], mipsT = performance.now(), mipsN = 0, booted = false, bootStart = 0, logLen = 0;
+const sticky = { ctrl: false, alt: false };
+
+async function fetchBytes(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(url + ': HTTP ' + r.status);
+  return new Uint8Array(await r.arrayBuffer());
+}
+
+function ov(title, text, buttons, bar) {
+  $('ov').hidden = !title;
+  if (!title) return;
+  $('ovTitle').textContent = title;
+  $('ovText').textContent = text;
+  $('ovButtons').hidden = !buttons;
+  $('bar').hidden = !bar;
+}
+
+async function powerOn() {
+  try {
+    ov('Loading', 'Fetching the emulator and the BarOS kernel image…', false, true);
+    $('barFill').style.width = '5%';
+    if (!wasmBytes) wasmBytes = await fetchBytes('baremu.wasm');
+    const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+    E = instance.exports;
+    [W, H] = $('res').value.split('x').map(Number);
+    cv.width = W; cv.height = H;
+    E.emu_new(256, W, H);
+    if (E.emu_embedded_len() > 0) {
+      E.emu_use_embedded(); // baros.efi built into the module
+    } else {
+      if (!efiBytes) efiBytes = await fetchBytes('baros.efi');
+      const p = E.emu_image_buffer(efiBytes.length);
+      new Uint8Array(E.memory.buffer, p, efiBytes.length).set(efiBytes);
+    }
+    setClock();
+    if (E.emu_boot() !== 0) { readLog(); throw new Error('the image did not load (see the serial console)'); }
+    synced = false; booted = false; bootStart = performance.now(); logLen = 0; $('log').textContent = '';
+    ov('Booting', 'UEFI hands over to baros.efi; the kernel sets up paging, the heap, PS/2 and the window manager, then paints the desktop.', false, true);
+    running = true;
+    requestAnimationFrame(frame);
+  } catch (err) {
+    running = false;
+    ov('Could not start', String(err.message || err), true, false);
+  }
+}
+
+function setClock() {
+  const d = new Date();
+  E.emu_set_clock(d.getFullYear(), d.getMonth() + 1, d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds());
+}
+
+function readLog() {
+  const n = E.emu_serial_len();
+  if (n === logLen) return;
+  const bytes = new Uint8Array(E.memory.buffer, E.emu_serial() + logLen, n - logLen);
+  const text = new TextDecoder().decode(bytes).replace(/\r/g, '');
+  logLen = n;
+  const pre = $('log');
+  pre.textContent += text;
+  if (pre.textContent.length > 60000) pre.textContent = pre.textContent.slice(-40000);
+  pre.scrollTop = pre.scrollHeight;
+  if (!booted && pre.textContent.includes('desktop up')) {
+    booted = true;
+    ov(null);
+    $('sState').textContent = 'running';
+  }
+  if (!booted) {
+    const steps = ['loaded baros.efi', 'ExitBootServices', 'memory:', 'ps/2:', 'desktop up'];
+    const done = steps.filter(s => pre.textContent.includes(s)).length;
+    $('barFill').style.width = (10 + done * 18) + '%';
+  }
+}
+
+function frame() {
+  if (!running) return;
+  const t0 = performance.now();
+  let st = 0;
+  for (;;) {
+    st = E.emu_run(40000, performance.now());
+    if (st >= 2) break;
+    if (st === 1 && E.emu_ms_to_tick(performance.now()) > 0) break;
+    if (performance.now() - t0 > 13) break;
+  }
+  busy += performance.now() - t0;
+  if (E.emu_screen_update()) {
+    if (!img || img.width !== W) img = new ImageData(W, H);
+    img.data.set(new Uint8Array(E.memory.buffer, E.emu_screen(), W * H * 4));
+    ctx.putImageData(img, 0, 0);
+  }
+  readLog();
+  if (!synced && booted && E.emu_mouse_ready()) {
+    E.emu_mouse(-4096, -4096, 0, 0); // pin the guest cursor to the top-left corner
+    curX = 0; curY = 0; synced = true;
+  }
+  const now = performance.now();
+  if (now - mipsT > 1000) {
+    const n = E.emu_instructions();
+    $('sMips').textContent = (busy > 1 ? ((n - mipsN) / busy / 1000).toFixed(0) : '0') + ' MIPS, CPU ' + Math.min(100, busy / (now - mipsT) * 100).toFixed(0) + '% busy';
+    busy = 0;
+    $('sInsns').textContent = (n / 1e6).toFixed(0) + ' M instructions';
+    if (!booted) $('sState').textContent = 'booting ' + ((now - bootStart) / 1000).toFixed(0) + ' s';
+    mipsN = n; mipsT = now;
+    if (now % 60000 < 1100) setClock();
+  }
+  if (st === 2) {
+    running = false; $('sState').textContent = 'off';
+    ov('BarOS powered off', 'The kernel wrote to the ACPI power port. Press Power to boot it again.', true, false);
+    return;
+  }
+  if (st === 3 || st === 4) {
+    resets = resets.filter(t => now - t < 20000); resets.push(now);
+    if (st === 4 || resets.length > 2) {
+      running = false; $('logBox').open = true; $('sState').textContent = 'stopped';
+      ov('The machine stopped', 'It crashed or kept resetting; the serial console below says why.', true, false);
+      return;
+    }
+    $('sState').textContent = 'rebooting';
+    running = false; powerOn();
+    return;
+  }
+  requestAnimationFrame(frame);
+}
+
+// ---------------------------------------------------------------- keyboard
+function sendCode(code, down) {
+  if (!E || !running) return;
+  if (code in EXT) { E.emu_key(0xe0); E.emu_key(EXT[code] | (down ? 0 : 0x80)); }
+  else if (code in SC) E.emu_key(SC[code] | (down ? 0 : 0x80));
+}
+function tap(code) {
+  const mods = [];
+  if (sticky.ctrl) mods.push('ControlLeft');
+  if (sticky.alt) mods.push('AltLeft');
+  mods.forEach(m => sendCode(m, true));
+  sendCode(code, true); sendCode(code, false);
+  mods.reverse().forEach(m => sendCode(m, false));
+  if (mods.length) { sticky.ctrl = sticky.alt = false; $('ctrl').classList.remove('on'); $('alt').classList.remove('on'); }
+}
+function typeChar(ch) {
+  const k = CH[ch]; if (!k) return;
+  if (k[1]) sendCode('ShiftLeft', true);
+  tap(k[0]);
+  if (k[1]) sendCode('ShiftLeft', false);
+}
+function onKey(e, down) {
+  if (!running) return;
+  const code = e.code;
+  if (!(code in SC) && !(code in EXT)) return; // touch keyboards: handled by the input event
+  e.preventDefault();
+  if (down && (sticky.ctrl || sticky.alt) && !e.ctrlKey && !e.altKey) { tap(code); return; }
+  sendCode(code, down);
+}
+document.addEventListener('keydown', e => { if (e.target.tagName !== 'SELECT' && e.target.tagName !== 'BUTTON') onKey(e, true); });
+document.addEventListener('keyup', e => { if (e.target.tagName !== 'SELECT' && e.target.tagName !== 'BUTTON') onKey(e, false); });
+const kbd = $('kbd');
+kbd.addEventListener('beforeinput', e => {
+  e.preventDefault();
+  if (e.inputType === 'deleteContentBackward') tap('Backspace');
+  else if (e.inputType === 'insertLineBreak' || e.inputType === 'insertParagraph') tap('Enter');
+  else if (e.data) for (const ch of e.data) typeChar(ch);
+});
+
+$('keys').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  const k = b.dataset.k;
+  if (k === 'kbd') { kbd.focus(); return; }
+  if (k === 'reset') { if (E) { running = false; powerOn(); } return; }
+  if (k === 'ctrl' || k === 'alt') { sticky[k] = !sticky[k]; b.classList.toggle('on', sticky[k]); return; }
+  if (k.startsWith('combo:')) {
+    const [m, key] = k.slice(6).split('+');
+    sendCode(m, true); sendCode(key, true); sendCode(key, false); sendCode(m, false);
+  } else tap(k);
+  if (document.activeElement === kbd) kbd.focus();
+});
+
+// ---------------------------------------------------------------- pointer
+function guestXY(e) {
+  const r = cv.getBoundingClientRect();
+  return [Math.round((e.clientX - r.left) / r.width * W), Math.round((e.clientY - r.top) / r.height * H)];
+}
+function moveTo(x, y, buttons) {
+  x = Math.max(0, Math.min(W - 1, x)); y = Math.max(0, Math.min(H - 1, y));
+  const dx = x - curX, dy = y - curY;
+  if (dx || dy || buttons !== btns) E.emu_mouse(dx, dy, 0, buttons);
+  curX = x; curY = y; btns = buttons;
+}
+const touches = new Map();
+let twoFinger = null, dragging = false;
+cv.addEventListener('pointerdown', e => {
+  if (!running || !synced) return;
+  cv.focus({ preventScroll: true });
+  cv.setPointerCapture(e.pointerId);
+  const [x, y] = guestXY(e);
+  if (e.pointerType === 'mouse') { moveTo(x, y, (e.buttons & 1) | (e.buttons & 2)); return; }
+  touches.set(e.pointerId, [x, y]);
+  if (touches.size === 2) {
+    twoFinger = [...touches.values()].reduce((a, p) => a + p[1], 0) / 2;
+    if (dragging) { moveTo(curX, curY, 0); dragging = false; }
+    return;
+  }
+  moveTo(x, y, 0);
+  moveTo(x, y, 1); dragging = true;
+});
+cv.addEventListener('pointermove', e => {
+  if (!running || !synced) return;
+  const [x, y] = guestXY(e);
+  if (e.pointerType === 'mouse') { moveTo(x, y, (e.buttons & 1) | (e.buttons & 2)); return; }
+  if (!touches.has(e.pointerId)) return;
+  touches.set(e.pointerId, [x, y]);
+  if (touches.size === 2 && twoFinger !== null) {
+    const avg = [...touches.values()].reduce((a, p) => a + p[1], 0) / 2;
+    const steps = Math.trunc((avg - twoFinger) / 24);
+    if (steps) { E.emu_mouse(0, 0, -steps, btns); twoFinger += steps * 24; }
+    return;
+  }
+  if (touches.size === 1) moveTo(x, y, dragging ? 1 : 0);
+});
+function endTouch(e) {
+  if (e.pointerType === 'mouse') { if (running && synced) { const [x, y] = guestXY(e); moveTo(x, y, (e.buttons & 1) | (e.buttons & 2)); } return; }
+  touches.delete(e.pointerId);
+  if (touches.size === 0) {
+    twoFinger = null;
+    if (running && synced) moveTo(curX, curY, 0);
+    dragging = false;
+  }
+}
+cv.addEventListener('pointerup', endTouch);
+cv.addEventListener('pointercancel', endTouch);
+cv.addEventListener('contextmenu', e => e.preventDefault());
+cv.addEventListener('wheel', e => {
+  if (!running || !synced) return;
+  e.preventDefault();
+  E.emu_mouse(0, 0, e.deltaY > 0 ? 1 : -1, btns);
+}, { passive: false });
+
+$('power').addEventListener('click', powerOn);
+}
+</script>
+</body>
+</html>

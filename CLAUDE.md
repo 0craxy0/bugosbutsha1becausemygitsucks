@@ -103,6 +103,12 @@ Keep the owner's rules above; they are permanent.
   owner's go-ahead), USB, SMP, networking.
 
 ### Hard-won facts (don't rediscover these)
+- `web/emu` (baremu) boots the real baros.efi in a browser. Change the kernel's
+  hardware use (new ports, MSRs, CPU instructions) and the emulator needs the
+  same: check with `headless` (boots to "desktop up") and `difftest` (0 failing
+  over the objdump of baros.efi + user programs). The emulator reports no local
+  APIC and no ACPI tables on purpose. The artifact host serves only web file
+  types, so build.sh embeds baros.efi inside baremu.wasm.
 - VirtualBox "Other/Unknown" is 32-bit -> 32-bit UEFI can't run BOOTX64.EFI. Use
   "Other/Unknown (64-bit)" (`--ostype Other_64 --long-mode on`). VM "Bar" is fixed;
   "B" isn't; "BarOS " (trailing space) is BIOS; "BarOS" is a Mac OS X type.
