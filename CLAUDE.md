@@ -87,7 +87,8 @@ Keep the owner's rules above; they are permanent.
   the first program), `> FILE` / `>> FILE`, background jobs `&`.
 - Apps: Terminal, Notes (click, wheel, word wrap), System monitor; windows drag,
   resize, Alt+Tab, Alt+F4. User windows: App::User. Launcher F1-F6 (F4-F6 spawn
-  paint, eel, life with owner usize::MAX: their text output is dropped).
+  paint, eel, life with owner usize::MAX: their text output goes to COM1).
+  At most 6 programs with windows (task.rs GFX_MAX_WINDOWS); 12 windows total.
 - Programs: hello, ask, countdown, primes, crash, yes, wc, grep, calc, life,
   eel, paint. `cargo clippy --release` clean (also `cd user && cargo clippy
   --release`); `cd tools/preview && cargo test`: 14 pass.

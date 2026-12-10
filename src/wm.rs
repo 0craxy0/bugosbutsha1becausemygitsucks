@@ -254,6 +254,9 @@ impl Wm {
     /// no terminal and is dropped).
     fn open(&mut self, index: usize) {
         if index >= BUILT_IN {
+            if self.windows.len() >= MAX_WINDOWS {
+                return; // no room for its window
+            }
             let name = APPS[index].to_ascii_lowercase();
             if let Some(p) = crate::programs::find(&name)
                 && let Err(e) = task::spawn(p.name, p.elf, usize::MAX, "")
@@ -502,10 +505,14 @@ impl Wm {
     fn poll_tasks(&mut self) {
         let windows = &mut self.windows;
         task::collect(
-            |owner, _pid, bytes, notice| {
+            |owner, pid, bytes, notice| {
                 if let Some(w) = windows.iter_mut().find(|w| w.id == owner) {
                     w.app.output(bytes, notice);
                     w.stale = true;
+                } else {
+                    // No terminal (started from the launcher): keep it in the serial log.
+                    let text = alloc::string::String::from_utf8_lossy(&bytes[..bytes.len().min(512)]);
+                    crate::kprintln!("pid {pid}: {}", text.trim_end());
                 }
             },
             &mut self.reaped,
@@ -530,7 +537,7 @@ impl Wm {
         task::gfx_poll(|pid, _owner, g| {
             if !g.opened {
                 g.opened = true;
-                opens.push(UserWindow::new(pid, g.w, g.h, &g.title));
+                opens.push((pid, UserWindow::new(pid, g.w, g.h, &g.title)));
             } else if g.fresh
                 && let Some(win) = windows.iter_mut().find(|w| matches!(&w.app, App::User(u) if u.pid == pid))
                 && let App::User(u) = &mut win.app
@@ -540,7 +547,12 @@ impl Wm {
                 win.stale = true;
             }
         });
-        for u in opens {
+        for (pid, u) in opens {
+            if self.windows.len() >= MAX_WINDOWS {
+                // No room: a program without its window would only burn CPU.
+                task::kill(pid, "no room for another window\n");
+                continue;
+            }
             self.open_app(App::User(u)); // its first frame is copied on the next poll
         }
     }

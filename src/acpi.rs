@@ -130,11 +130,16 @@ pub fn mask_ioapics(rsdp: u64) -> usize {
     let mut count = 0;
     let mut i = 44; // header (36) + local APIC address + flags
     while let (Some(&kind), Some(&len)) = (madt.get(i), madt.get(i + 1)) {
-        if len < 2 {
+        if len < 2 || i + len as usize > madt.len() {
             break;
         }
+        // IOAPIC entry: 12 bytes; its registers sit in the chipset's MMIO
+        // window below 4 GiB (never in RAM), 1 KiB aligned.
         if kind == 1
+            && len >= 12
             && let Some(addr) = u32_at(madt, i + 4)
+            && (0xfe00_0000..0xff00_0000).contains(&addr)
+            && addr.is_multiple_of(0x400)
             && phys(addr, 0x20).is_some()
         {
             // SAFETY: IOAPIC registers per the MADT, identity mapped (checked);

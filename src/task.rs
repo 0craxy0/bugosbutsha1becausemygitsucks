@@ -87,8 +87,11 @@ pub struct Gfx {
     pub fresh: bool,
 }
 
-/// Largest window a program may ask for (its frame lives on the kernel heap).
+/// Largest window a program may ask for (its frame lives on the kernel heap,
+/// three times over: here, in the app and in the window's pixels).
 pub const GFX_MAX: (usize, usize) = (1024, 768);
+/// Programs with windows at once (each can hold ~9 MiB of kernel heap).
+const GFX_MAX_WINDOWS: usize = 6;
 
 impl Task {
     fn kstack_top(&self) -> u64 {
@@ -305,11 +308,24 @@ impl Scheduler {
             }
             11 => {
                 // window(w, h, title, title_len): ask for a window of w x h pixels.
-                let title = t.user_bytes(c, d.min(48)).and_then(|b| core::str::from_utf8(b).ok()).map(String::from);
+                // At most 48 bytes of title, cut at a character boundary.
+                let title = t.user_bytes(c, d.min(48)).map(|b| match core::str::from_utf8(b) {
+                    Ok(s) => String::from(s),
+                    Err(e) => String::from(core::str::from_utf8(&b[..e.valid_up_to()]).unwrap_or("")),
+                });
                 let (w, h) = (a as usize, b as usize);
+                let windows = self.tasks.iter().filter(|t| t.gfx.is_some()).count();
+                let t = self.cur();
+                let mut pixels = Vec::new();
                 match title {
-                    Some(title) if t.gfx.is_none() && (16..=GFX_MAX.0).contains(&w) && (16..=GFX_MAX.1).contains(&h) => {
-                        let pixels = alloc::vec![0; w * h];
+                    Some(title)
+                        if t.gfx.is_none()
+                            && windows < GFX_MAX_WINDOWS
+                            && (16..=GFX_MAX.0).contains(&w)
+                            && (16..=GFX_MAX.1).contains(&h)
+                            && pixels.try_reserve_exact(w * h).is_ok() =>
+                    {
+                        pixels.extend(core::iter::repeat_n(0, w * h)); // fits: reserved above
                         t.gfx = Some(Gfx { w, h, title, pixels, events: VecDeque::new(), opened: false, fresh: true });
                         (0, false)
                     }

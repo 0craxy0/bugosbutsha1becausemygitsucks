@@ -576,6 +576,8 @@ impl Terminal {
         }
         let action = self.run(cmd);
         if self.foreground.take().is_some() {
+            // Typed lines go to the shell now: a job that reads gets end of input.
+            task::send_eof(self.stdin_pid);
             let new: Vec<u64> = task::pids_owned_by(self.window).into_iter().filter(|p| !self.jobs.contains(p)).collect();
             let s = alloc::format!("[pid {}]\n", new.iter().map(|p| alloc::format!("{p}")).collect::<Vec<_>>().join(" "));
             self.jobs.extend(new);
@@ -870,7 +872,9 @@ impl Notes {
     fn click(&mut self, x: i32, y: i32) -> Action {
         let Some(last) = self.rows.len().checked_sub(1) else { return Action::None };
         let row = (self.top + ((y - PAD).max(0) / LEADING) as usize).min(last);
-        let (s, e) = self.rows[row];
+        // Rows are from the last draw; keys since then may have shortened the text.
+        let e = self.rows[row].1.min(self.text.len());
+        let s = self.rows[row].0.min(e);
         let tx = x - PAD;
         let mut k = s;
         while k < e && tx >= (measure(&self.text[s..k]) + measure(&self.text[s..k + 1])) / 2 {
