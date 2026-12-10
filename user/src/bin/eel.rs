@@ -4,7 +4,7 @@
 #![no_std]
 #![no_main]
 
-use baros::{entry, keys, println};
+use baros::{entry, keys, println, Event, Events};
 
 entry!(main);
 
@@ -171,10 +171,10 @@ fn main() {
     let mut game = Game::new(eel, &mut rng);
     let mut tick = 0u64;
     let mut last_step = baros::uptime_ms();
+    let mut events = Events::new();
     loop {
-        let mut input = [0u8; 16];
-        let n = baros::poll(&mut input);
-        for &k in &input[..n] {
+        while let Some(e) = events.next_event() {
+            let Event::Key(k) = e else { continue };
             match k {
                 keys::UP => game.steer((0, -1)),
                 keys::DOWN => game.steer((0, 1)),

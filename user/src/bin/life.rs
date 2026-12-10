@@ -4,7 +4,7 @@
 #![no_std]
 #![no_main]
 
-use baros::{entry, keys, println};
+use baros::{entry, keys, println, Event, Events};
 
 entry!(main);
 
@@ -81,10 +81,10 @@ fn main() {
     }
     seed(grid, baros::uptime_ms() | 1);
     let mut paused = false;
+    let mut events = Events::new();
     loop {
-        let mut keys_in = [0u8; 16];
-        let n = baros::poll(&mut keys_in);
-        for &k in &keys_in[..n] {
+        while let Some(e) = events.next_event() {
+            let Event::Key(k) = e else { continue };
             match k {
                 b' ' => paused = !paused,
                 b'r' | b'R' => seed(grid, baros::uptime_ms() | 1),
