@@ -470,9 +470,9 @@ impl Wm {
     fn poll_tasks(&mut self) {
         let windows = &mut self.windows;
         task::collect(
-            |owner, _pid, bytes| {
+            |owner, _pid, bytes, notice| {
                 if let Some(w) = windows.iter_mut().find(|w| w.id == owner) {
-                    w.app.output(bytes);
+                    w.app.output(bytes, notice);
                     w.stale = true;
                 }
             },

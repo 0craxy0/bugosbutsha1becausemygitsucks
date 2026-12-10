@@ -84,9 +84,15 @@ impl App {
         Action::None
     }
 
-    pub fn output(&mut self, bytes: &[u8]) {
+    /// Program output; a `notice` (why it ended) skips pipes and redirection.
+    pub fn output(&mut self, bytes: &[u8], notice: bool) {
         if let App::Terminal(t) = self {
-            t.output(bytes);
+            if notice {
+                t.fresh_line();
+                t.write(bytes);
+            } else {
+                t.output(bytes);
+            }
         }
     }
 
@@ -298,17 +304,20 @@ impl Terminal {
         }
     }
 
+    /// A program ended. Only the foreground one (the last of a pipeline) is
+    /// reported: earlier stages exiting must not cut into its output.
     fn exited(&mut self, pid: u64, code: i64) {
-        if self.foreground.is_some_and(|(p, _)| p == pid) {
-            self.foreground = None;
-            self.pending.clear();
-            self.set_title();
-            if let Some((name, append)) = self.redirect.take() {
-                let data = core::mem::take(&mut self.captured);
-                if let Err(e) = fs::write(&name, &data, append) {
-                    self.fresh_line();
-                    self.print(&alloc::format!("{name}: {e}\n"));
-                }
+        if !self.foreground.is_some_and(|(p, _)| p == pid) {
+            return;
+        }
+        self.foreground = None;
+        self.pending.clear();
+        self.set_title();
+        if let Some((name, append)) = self.redirect.take() {
+            let data = core::mem::take(&mut self.captured);
+            if let Err(e) = fs::write(&name, &data, append) {
+                self.fresh_line();
+                self.print(&alloc::format!("{name}: {e}\n"));
             }
         }
         self.fresh_line();
@@ -356,13 +365,8 @@ impl Terminal {
             match ev.key {
                 Key::Char(b'c') if ev.ctrl => {
                     self.pending.clear();
-                    // With output going to a file, say ^C here instead.
-                    let redirected = self.redirect.is_some();
-                    if redirected {
-                        self.write(b"^C\n");
-                    }
                     for p in task::pids_owned_by(self.window) {
-                        task::kill(p, if p == last && !redirected { "^C\n" } else { "" });
+                        task::kill(p, if p == last { "^C\n" } else { "" });
                     }
                 }
                 // Ctrl+D sends the line so far, or on an empty line ends the input.
@@ -461,7 +465,7 @@ impl Terminal {
                 return Action::Redraw;
             }
             let text = self.capture(cmd);
-            if let Err(e) = fs::write(name, text.as_bytes(), append) {
+            if let Err(e) = fs::write(name, &text, append) {
                 let _ = writeln!(out, "{name}: {e}");
             }
         } else {
@@ -498,6 +502,9 @@ impl Terminal {
         let Some(first) = names.first() else { return };
         // Longest prefix all matches share.
         let common = names.iter().fold(first.len(), |n, s| first.bytes().zip(s.bytes()).take(n).take_while(|(a, b)| a == b).count());
+        if self.input.len() + first.len() + 1 > 200 {
+            return;
+        }
         if names.len() == 1 {
             let done = alloc::format!("{} ", &first[word.len()..]);
             self.input.push_str(&done);
@@ -511,10 +518,14 @@ impl Terminal {
     }
 
     /// Runs a shell command with its output returned instead of shown.
-    fn capture(&mut self, cmd: &str) -> String {
-        let shown = core::mem::replace(&mut self.lines, alloc::vec![String::new()]);
-        self.run_command(cmd);
-        core::mem::replace(&mut self.lines, shown).join("\n")
+    /// `cat FILE` passes the file's bytes through unchanged (no added newline).
+    fn capture(&mut self, cmd: &str) -> Vec<u8> {
+        if let Some(name) = cmd.strip_prefix("cat ")
+            && let Some(data) = fs::read(name.trim())
+        {
+            return data;
+        }
+        self.command(cmd).0.into_bytes()
     }
 
     /// Program output: shown, or collected for a `> FILE` redirection.
@@ -528,6 +539,13 @@ impl Terminal {
     }
 
     fn run_command(&mut self, line: &str) -> Action {
+        let (out, action) = self.command(line);
+        self.print(&out);
+        action
+    }
+
+    /// Runs one shell command; returns its output text (not yet shown).
+    fn command(&mut self, line: &str) -> (String, Action) {
         let (cmd, arg) = line.split_once(' ').map_or((line, ""), |(c, a)| (c, a.trim()));
         let mut out = String::new();
         let mut action = Action::Redraw;
@@ -650,8 +668,7 @@ impl Terminal {
             }
             name => self.start(name, arg, &mut out),
         }
-        self.print(&out);
-        action
+        (out, action)
     }
 
     /// `a ARGS | b ARGS | ...`. The first stage may be a shell command that
@@ -669,6 +686,7 @@ impl Terminal {
         let mut stages = Vec::new();
         for part in parts.split('|') {
             let part = part.trim();
+            let part = part.strip_prefix("run ").unwrap_or(part).trim();
             let (name, args) = part.split_once(' ').map_or((part, ""), |(n, a)| (n, a.trim()));
             match programs::find(name) {
                 Some(p) => stages.push((p, args)),
@@ -701,7 +719,7 @@ impl Terminal {
         self.foreground = Some((pids[0], stages[stages.len() - 1].0.name));
         self.stdin_pid = pids[pids.len() - 1];
         if let Some(text) = feed {
-            task::send_input(self.stdin_pid, text.as_bytes());
+            task::send_text(self.stdin_pid, &text);
             task::send_eof(self.stdin_pid);
         }
         self.set_title();

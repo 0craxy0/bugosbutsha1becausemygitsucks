@@ -49,6 +49,9 @@ pub struct Task {
     /// Mapped user ranges [start, end): what system calls may touch.
     extents: Vec<(u64, u64)>,
     pub output: Vec<u8>,
+    /// Why the task ended (fault, kill): always shown in its terminal, never
+    /// piped or redirected.
+    notice: String,
     pub input: VecDeque<u8>,
     pub cpu_ticks: u64,
     /// Window of the terminal that started it.
@@ -120,6 +123,7 @@ pub fn init() {
             space: None,
             extents: Vec::new(),
             output: Vec::new(),
+            notice: String::new(),
             input: VecDeque::new(),
             cpu_ticks: 0,
             owner: usize::MAX,
@@ -192,7 +196,7 @@ impl Scheduler {
     /// Ends the current user task (fault or exit). The caller then switches away.
     pub fn exit_current(&mut self, code: i64, message: &str) {
         let t = self.cur();
-        t.output.extend_from_slice(message.as_bytes());
+        t.notice.push_str(message);
         t.state = State::Exited(code);
     }
 
@@ -322,6 +326,7 @@ pub fn spawn(name: &'static str, elf: &[u8], owner: usize, args: &str) -> Result
             space: Some(space),
             extents,
             output: Vec::new(),
+            notice: String::new(),
             input: VecDeque::new(),
             cpu_ticks: 0,
             owner,
@@ -380,7 +385,7 @@ fn pump(tasks: &mut [Task]) {
 pub fn kill(pid: u64, message: &str) -> bool {
     SCHED.with(|s| match s.tasks.iter_mut().skip(1).find(|t| t.pid == pid) {
         Some(t) if !matches!(t.state, State::Exited(_)) => {
-            t.output.extend_from_slice(message.as_bytes());
+            t.notice.push_str(message);
             t.state = State::Exited(128 + 9);
             true
         }
@@ -396,15 +401,18 @@ pub struct Reaped {
 }
 
 /// Moves queued output into `sink(owner, pid, bytes)` and frees exited tasks.
-pub fn collect(mut sink: impl FnMut(usize, u64, &[u8]), reaped: &mut Vec<Reaped>) {
+pub fn collect(mut sink: impl FnMut(usize, u64, &[u8], bool), reaped: &mut Vec<Reaped>) {
     // Pull data out under the lock, then call `sink` (which may allocate and draw) outside it.
-    let mut out: Vec<(usize, u64, Vec<u8>)> = Vec::new();
+    let mut out: Vec<(usize, u64, Vec<u8>, bool)> = Vec::new();
     let mut dead: Vec<Task> = Vec::new();
     SCHED.with(|s| {
         pump(&mut s.tasks);
         for t in s.tasks.iter_mut().skip(1) {
             if !t.output.is_empty() && t.pipe_to.is_none() {
-                out.push((t.owner, t.pid, core::mem::take(&mut t.output)));
+                out.push((t.owner, t.pid, core::mem::take(&mut t.output), false));
+            }
+            if !t.notice.is_empty() {
+                out.push((t.owner, t.pid, core::mem::take(&mut t.notice).into_bytes(), true));
             }
         }
         // Task 0 is current while it runs this, so removing others is safe.
@@ -418,8 +426,8 @@ pub fn collect(mut sink: impl FnMut(usize, u64, &[u8]), reaped: &mut Vec<Reaped>
             }
         }
     });
-    for (owner, pid, bytes) in &out {
-        sink(*owner, *pid, bytes);
+    for (owner, pid, bytes, notice) in &out {
+        sink(*owner, *pid, bytes, *notice);
     }
     for t in dead {
         let State::Exited(code) = t.state else { continue };
@@ -429,11 +437,22 @@ pub fn collect(mut sink: impl FnMut(usize, u64, &[u8]), reaped: &mut Vec<Reaped>
     }
 }
 
-/// Queues typed input (a finished line) for `pid`'s `read`.
+/// Queues typed input (a finished line) for `pid`'s `read`. Bounded: a
+/// program that never reads must not hoard typed lines.
 pub fn send_input(pid: u64, bytes: &[u8]) {
+    feed(pid, bytes, OUT_CAP);
+}
+
+/// Queues a shell command's whole output (at most a RAM-disk file) as `pid`'s input.
+pub fn send_text(pid: u64, bytes: &[u8]) {
+    feed(pid, bytes, usize::MAX);
+}
+
+fn feed(pid: u64, bytes: &[u8], cap: usize) {
     SCHED.with(|s| {
         if let Some(t) = s.tasks.iter_mut().find(|t| t.pid == pid) {
-            t.input.extend(bytes);
+            let room = cap.saturating_sub(t.input.len());
+            t.input.extend(&bytes[..bytes.len().min(room)]);
         }
     });
 }
