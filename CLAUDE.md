@@ -95,7 +95,8 @@ Keep the owner's rules above; they are permanent.
   needs `--mouse ps2`; NEM is slow (old desktop paint took ~1.3 s), the compositor
   re-renders a whole window per user frame; VMSVGA framebuffer format should be BGR.
 - Open review items: a stray LAPIC vector gets no EOI; no guard pages or IST
-  stacks (kernel stack overflow = silent corruption); CR0.EM/CR4.OSFXSR left as
+  stacks (task kernel stacks carry a canary checked on every switch, so an
+  overflow panics, but only after the fact); CR0.EM/CR4.OSFXSR left as
   firmware set them; `arch::power_off` fallback pokes emulator ports.
 - Not done: disk drivers / persistent files (writing to a real disk needs the
   owner's go-ahead), USB, SMP, networking.

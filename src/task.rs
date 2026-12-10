@@ -38,6 +38,11 @@ pub enum State {
 #[repr(C, align(16))]
 struct KernelStack([u8; KSTACK]);
 
+/// Written at the bottom of every task's kernel stack and checked on each
+/// switch: the stacks have no guard page, so this turns an overflow into a
+/// clear panic instead of silent heap corruption.
+const STACK_CANARY: [u8; 8] = *b"BarOSstk";
+
 pub struct Task {
     pub pid: u64,
     pub name: &'static str,
@@ -177,7 +182,11 @@ impl Scheduler {
     /// Saves `frame` as the current task's and returns the frame to resume:
     /// the next ready task in round-robin order, or `to_kernel` forces task 0.
     pub fn switch(&mut self, frame: *mut Frame, to_kernel: bool) -> *mut Frame {
-        self.tasks[self.current].frame = frame;
+        let cur = &mut self.tasks[self.current];
+        cur.frame = frame;
+        if cur.kstack.as_ref().is_some_and(|k| k.0[..8] != STACK_CANARY) {
+            panic!("kernel stack overflow in pid {} ({})", cur.pid, cur.name);
+        }
         let n = self.tasks.len();
         let next = if to_kernel {
             0
@@ -367,6 +376,7 @@ pub fn spawn(name: &'static str, elf: &[u8], owner: usize, args: &str) -> Result
     extents.push((stack_bottom, USER_STACK_TOP));
 
     let mut kstack = Box::new(KernelStack([0; KSTACK]));
+    kstack.0[..8].copy_from_slice(&STACK_CANARY);
     let top = kstack.0.as_mut_ptr() as u64 + KSTACK as u64;
     let frame = (top - size_of::<Frame>() as u64) as *mut Frame;
     // SAFETY: the frame lies inside the new kernel stack, suitably aligned.
