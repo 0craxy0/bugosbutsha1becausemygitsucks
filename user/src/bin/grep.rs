@@ -8,7 +8,7 @@ use baros::{entry, println};
 
 entry!(main);
 
-static mut BUF: [u8; 64 * 1024] = [0; 64 * 1024];
+static mut BUF: [u8; 1 << 20] = [0; 1 << 20]; // the largest RAM-disk file
 
 fn contains(line: &[u8], pat: &[u8]) -> bool {
     pat.is_empty() || line.windows(pat.len()).any(|w| w == pat)

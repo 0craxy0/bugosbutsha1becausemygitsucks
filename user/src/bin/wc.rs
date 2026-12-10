@@ -29,7 +29,7 @@ impl Count {
 }
 
 fn main() {
-    static mut BUF: [u8; 64 * 1024] = [0; 64 * 1024];
+    static mut BUF: [u8; 1 << 20] = [0; 1 << 20]; // the largest RAM-disk file
     // SAFETY: single-threaded; the only reference to BUF.
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(BUF) };
     let args = baros::args();
@@ -52,7 +52,7 @@ fn main() {
         };
         let mut c = Count::default();
         c.feed(&buf[..size.min(buf.len())]);
-        let note = if size > buf.len() { " (counted the first 64 KiB)" } else { "" };
+        let note = if size > buf.len() { " (counted the first 1 MiB)" } else { "" };
         println!("{}\t{}\t{size}\t{name}{note}", c.lines, c.words);
     }
 }
