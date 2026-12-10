@@ -86,7 +86,7 @@ impl App {
 
     pub fn output(&mut self, bytes: &[u8]) {
         if let App::Terminal(t) = self {
-            t.write(bytes);
+            t.output(bytes);
         }
     }
 
@@ -195,6 +195,8 @@ fn caret(c: &mut Canvas, (x, y): (i32, i32)) {
 const PROMPT: &str = "bar $ ";
 const SCROLLBACK: usize = 400;
 const MAX_LINE: usize = 4096;
+/// Shell commands that only print, so they can feed a pipe or a file.
+const PRINTERS: [&str; 9] = ["echo", "cat", "ls", "ps", "mem", "date", "uptime", "help", "programs"];
 
 pub struct Terminal {
     window: usize,
@@ -207,6 +209,9 @@ pub struct Terminal {
     stdin_pid: u64,
     /// The line being typed for the program (echoed; sent on Enter).
     pending: String,
+    /// `PROGRAM > FILE` (or `>>`, true = append): output collected for FILE.
+    redirect: Option<(String, bool)>,
+    captured: Vec<u8>,
     title: String,
     /// Earlier commands, oldest first; `recall` indexes it while browsing.
     history: Vec<String>,
@@ -226,6 +231,8 @@ impl Terminal {
             foreground: None,
             stdin_pid: 0,
             pending: String::new(),
+            redirect: None,
+            captured: Vec::new(),
             title: String::new(),
             history: Vec::new(),
             recall: None,
@@ -291,6 +298,13 @@ impl Terminal {
             self.foreground = None;
             self.pending.clear();
             self.set_title();
+            if let Some((name, append)) = self.redirect.take() {
+                let data = core::mem::take(&mut self.captured);
+                if let Err(e) = fs::write(&name, &data, append) {
+                    self.fresh_line();
+                    self.print(&alloc::format!("{name}: {e}\n"));
+                }
+            }
         }
         self.fresh_line();
         // Faults and kills already printed why; report plain exit codes only.
@@ -337,8 +351,13 @@ impl Terminal {
             match ev.key {
                 Key::Char(b'c') if ev.ctrl => {
                     self.pending.clear();
+                    // With output going to a file, say ^C here instead.
+                    let redirected = self.redirect.is_some();
+                    if redirected {
+                        self.write(b"^C\n");
+                    }
                     for p in task::pids_owned_by(self.window) {
-                        task::kill(p, if p == last { "^C\n" } else { "" });
+                        task::kill(p, if p == last && !redirected { "^C\n" } else { "" });
                     }
                 }
                 // Ctrl+D sends the line so far, or on an empty line ends the input.
@@ -406,20 +425,80 @@ impl Terminal {
         Action::Redraw
     }
 
+    /// Runs a command line: `> FILE` / `>> FILE` redirection, pipes, then
+    /// the command itself.
     fn run(&mut self, line: &str) -> Action {
-        if line.contains('|') {
-            let mut out = String::new();
-            self.start_pipeline(line, &mut out);
-            self.print(&out);
+        let Some((cmd, target)) = line.split_once('>') else {
+            if line.contains('|') {
+                let mut out = String::new();
+                self.start_pipeline(line, &mut out);
+                self.print(&out);
+                return Action::Redraw;
+            }
+            return self.run_command(line);
+        };
+        let (append, name) = match target.strip_prefix('>') {
+            Some(rest) => (true, rest.trim()),
+            None => (false, target.trim()),
+        };
+        let cmd = cmd.trim();
+        let cmd = cmd.strip_prefix("run ").unwrap_or(cmd).trim();
+        let first = cmd.split(' ').next().unwrap_or("");
+        if !fs::valid_name(name) {
+            self.print("usage: COMMAND > FILE (names: letters, digits, . _ -)\n");
             return Action::Redraw;
         }
+        let mut out = String::new();
+        if programs::find(first).is_none() && !cmd.contains('|') {
+            if !PRINTERS.contains(&first) {
+                self.print(&alloc::format!("{first}: its output can't go to a file\n"));
+                return Action::Redraw;
+            }
+            let text = self.capture(cmd);
+            if let Err(e) = fs::write(name, text.as_bytes(), append) {
+                let _ = writeln!(out, "{name}: {e}");
+            }
+        } else {
+            if cmd.contains('|') {
+                self.start_pipeline(cmd, &mut out);
+            } else {
+                let (n, a) = cmd.split_once(' ').map_or((cmd, ""), |(n, a)| (n, a.trim()));
+                self.start(n, a, &mut out);
+            }
+            if self.foreground.is_some() {
+                self.redirect = Some((String::from(name), append));
+                self.captured.clear();
+            }
+        }
+        self.print(&out);
+        Action::Redraw
+    }
+
+    /// Runs a shell command with its output returned instead of shown.
+    fn capture(&mut self, cmd: &str) -> String {
+        let shown = core::mem::replace(&mut self.lines, alloc::vec![String::new()]);
+        self.run_command(cmd);
+        core::mem::replace(&mut self.lines, shown).join("\n")
+    }
+
+    /// Program output: shown, or collected for a `> FILE` redirection.
+    fn output(&mut self, bytes: &[u8]) {
+        if self.redirect.is_some() {
+            let room = fs::MAX_FILE.saturating_sub(self.captured.len());
+            self.captured.extend_from_slice(&bytes[..bytes.len().min(room)]);
+        } else {
+            self.write(bytes);
+        }
+    }
+
+    fn run_command(&mut self, line: &str) -> Action {
         let (cmd, arg) = line.split_once(' ').map_or((line, ""), |(c, a)| (c, a.trim()));
         let mut out = String::new();
         let mut action = Action::Redraw;
         match cmd {
             "" => {}
             "help" => out.push_str(
-                "help\tthis list (Up/Down recall commands, PageUp or wheel scrolls)\nclear\tclear the screen (Ctrl+L)\necho TEXT\tprint TEXT; add > FILE to write a file, >> FILE to append\n\
+                "help\tthis list (Up/Down recall commands, PageUp or wheel scrolls)\nclear\tclear the screen (Ctrl+L)\necho TEXT\tprint TEXT\nCMD > FILE\tsave the output in FILE (>> appends), e.g. ps > ps.txt\n\
                  date\tdate and time\nuptime\ttime since boot\nmem\tmemory use\nps\tprocesses\n\
                  programs\tprograms you can run\nrun NAME\tstart a program (or just type NAME ARGS)\nA | B\tpipe A's output into program B, e.g. ps | wc (Ctrl+D ends typed input)\n\
                  kill PID\tstop a process (Ctrl+C stops the one running here)\n\
@@ -432,22 +511,9 @@ impl Terminal {
                 self.lines.clear();
                 self.lines.push(String::new());
             }
-            "echo" => match arg.split_once('>') {
-                Some((text, target)) => {
-                    let (append, name) = match target.strip_prefix('>') {
-                        Some(rest) => (true, rest.trim()),
-                        None => (false, target.trim()),
-                    };
-                    let mut data = String::from(text.trim_end());
-                    data.push('\n');
-                    if let Err(e) = fs::write(name, data.as_bytes(), append) {
-                        let _ = writeln!(out, "echo: {e}");
-                    }
-                }
-                None => {
-                    let _ = writeln!(out, "{arg}");
-                }
-            },
+            "echo" => {
+                let _ = writeln!(out, "{arg}");
+            }
             "ls" => {
                 let files = fs::list();
                 if files.is_empty() {
@@ -555,18 +621,13 @@ impl Terminal {
     /// `a ARGS | b ARGS | ...`. The first stage may be a shell command that
     /// only prints (`ps | wc`): its text becomes the first program's input.
     fn start_pipeline(&mut self, line: &str, out: &mut String) {
-        const PRINTERS: [&str; 9] = ["echo", "cat", "ls", "ps", "mem", "date", "uptime", "help", "programs"];
         let (first, rest) = line.split_once('|').expect("caller checked");
         let first = first.trim();
         let first_name = first.split(' ').next().unwrap_or("");
         let mut feed = None;
         let mut parts = line;
-        if programs::find(first_name).is_none() && PRINTERS.contains(&first_name) && !first.contains('>') {
-            // Run it with its output captured instead of shown.
-            let shown = core::mem::replace(&mut self.lines, alloc::vec![String::new()]);
-            self.run(first);
-            let text = core::mem::replace(&mut self.lines, shown).join("\n");
-            feed = Some(text);
+        if programs::find(first_name).is_none() && PRINTERS.contains(&first_name) {
+            feed = Some(self.capture(first));
             parts = rest;
         }
         let mut stages = Vec::new();

@@ -29,7 +29,8 @@ built-in apps.
 - **Desktop**: the glass clock over water caustics, now with a launcher in
   the frosted lens, windows you can drag, focus and close, and a cursor.
 - **Apps**:
-  - **Terminal**: `help`, `clear`, `echo` (with `> FILE` / `>> FILE`),
+  - **Terminal**: `help`, `clear`, `echo`, `> FILE` / `>> FILE` after any
+    command or program (`ps > ps.txt`, `hello | wc >> log.txt`),
     `date`, `uptime`, `mem`, `ps`, `programs`, `run NAME ARGS` (or just `NAME ARGS`),
     pipes (`hello | wc`, `ps | grep wc`: a shell command may feed the
     first program), `kill PID`, `open APP`, `ls`, `cat`, `rm`, `notes FILE`, `reboot`,

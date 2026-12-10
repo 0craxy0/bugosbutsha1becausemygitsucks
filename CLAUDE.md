@@ -77,7 +77,8 @@ Keep the owner's rules above; they are permanent.
 - Done and booted: ExitBootServices, kernel core, paging, heap, PS/2 kbd+mouse
   (wheel via IntelliMouse), RTC, serial log, ACPI S5 shutdown (pc + q35), reboot,
   scheduler + ring-3 ELF programs + int 0x80 syscalls 0-10 (2 = old read_key, removed; incl. args, read/write
-  file, blocking read), pipes `a | b` (SIGPIPE-style 141, Ctrl+D = EOF), RAM disk, WM with frosted windows (drag/focus/close, Alt+Tab, Alt+F4),
+  file, blocking read), pipes `a | b` (SIGPIPE-style 141, Ctrl+D = EOF),
+  `> FILE`/`>> FILE` for builtins and programs, cooked terminal input, RAM disk, WM with frosted windows (drag/focus/close, Alt+Tab, Alt+F4),
   launcher clicks + hover, Terminal (history, scrollback, wheel), Notes editor,
   System monitor with CPU %, Ctrl+C, segfault isolation. Programs: hello, ask,
   countdown, primes, crash, yes, wc, grep. `cargo clippy --release` clean;
