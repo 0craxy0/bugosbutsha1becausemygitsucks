@@ -21,8 +21,9 @@ built-in apps.
   `pc` and `q35` machines).
 - **Processes**: user programs are ELF files built from `user/` and embedded
   in the image. They run in ring 3, are preempted every 10 ms, and call the
-  kernel with `int 0x80` (exit, write, read key, yield, sleep, uptime, pid,
-  arguments, read file, write file, read input).
+  kernel with `int 0x80` (exit, write, yield, sleep, uptime, pid, arguments,
+  read file, write file, read input). The terminal echoes and edits typed
+  lines and hands them over on Enter (Ctrl+D ends the input), like a Unix tty.
   A process that faults (for example by touching kernel memory) is stopped
   with "Segmentation fault"; the rest of the system keeps running.
 - **Desktop**: the glass clock over water caustics, now with a launcher in

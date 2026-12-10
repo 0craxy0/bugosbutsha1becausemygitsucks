@@ -205,6 +205,8 @@ pub struct Terminal {
     foreground: Option<(u64, &'static str)>,
     /// Who gets typed keys: the first program of the pipeline.
     stdin_pid: u64,
+    /// The line being typed for the program (echoed; sent on Enter).
+    pending: String,
     title: String,
     /// Earlier commands, oldest first; `recall` indexes it while browsing.
     history: Vec<String>,
@@ -223,6 +225,7 @@ impl Terminal {
             input: String::new(),
             foreground: None,
             stdin_pid: 0,
+            pending: String::new(),
             title: String::new(),
             history: Vec::new(),
             recall: None,
@@ -286,6 +289,7 @@ impl Terminal {
     fn exited(&mut self, pid: u64, code: i64) {
         if self.foreground.is_some_and(|(p, _)| p == pid) {
             self.foreground = None;
+            self.pending.clear();
             self.set_title();
         }
         self.fresh_line();
@@ -332,18 +336,33 @@ impl Terminal {
             let pid = self.stdin_pid;
             match ev.key {
                 Key::Char(b'c') if ev.ctrl => {
+                    self.pending.clear();
                     for p in task::pids_owned_by(self.window) {
                         task::kill(p, if p == last { "^C\n" } else { "" });
                     }
                 }
-                Key::Char(b'd') if ev.ctrl => task::send_eof(pid),
-                Key::Char(ch) if !ev.ctrl => task::send_key(pid, ch),
-                Key::Enter => task::send_key(pid, b'\n'),
-                Key::Backspace => task::send_key(pid, 8),
-                Key::Tab => task::send_key(pid, b'\t'),
+                // Ctrl+D sends the line so far, or on an empty line ends the input.
+                Key::Char(b'd') if ev.ctrl => match self.pending.is_empty() {
+                    true => task::send_eof(pid),
+                    false => task::send_input(pid, core::mem::take(&mut self.pending).as_bytes()),
+                },
+                Key::Char(ch) if !ev.ctrl && self.pending.len() < MAX_LINE => {
+                    self.pending.push(ch as char);
+                    self.write(&[ch]);
+                }
+                Key::Tab if self.pending.len() < MAX_LINE => {
+                    self.pending.push('\t');
+                    self.write(b"\t");
+                }
+                Key::Backspace if self.pending.pop().is_some() => self.write(&[8]),
+                Key::Enter => {
+                    self.pending.push('\n');
+                    self.write(b"\n");
+                    task::send_input(pid, core::mem::take(&mut self.pending).as_bytes());
+                }
                 _ => return Action::None,
             }
-            return Action::Redraw; // the program echoes what it wants shown; redraw drops the scrollback hint
+            return Action::Redraw; // also drops the scrollback hint
         }
         match ev.key {
             Key::Char(b'c') if ev.ctrl => {

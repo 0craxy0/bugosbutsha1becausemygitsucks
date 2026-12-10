@@ -226,7 +226,6 @@ impl Scheduler {
                     (n as u64, false)
                 }
             }
-            2 => (t.input.pop_front().map_or(0, u64::from), false),
             3 => (0, true),
             4 => {
                 let wait = a.div_ceil(arch::MS_PER_TICK).max(1);
@@ -430,11 +429,11 @@ pub fn collect(mut sink: impl FnMut(usize, u64, &[u8]), reaped: &mut Vec<Reaped>
     }
 }
 
-/// Queues a key for `pid`'s `read_key`.
-pub fn send_key(pid: u64, key: u8) {
+/// Queues typed input (a finished line) for `pid`'s `read`.
+pub fn send_input(pid: u64, bytes: &[u8]) {
     SCHED.with(|s| {
         if let Some(t) = s.tasks.iter_mut().find(|t| t.pid == pid) {
-            t.input.push_back(key);
+            t.input.extend(bytes);
         }
     });
 }

@@ -1,4 +1,4 @@
-//! Reads a line of keyboard input and answers.
+//! Reads a line of input and answers.
 
 #![no_std]
 #![no_main]
@@ -9,25 +9,17 @@ entry!(main);
 
 fn main() {
     print!("What's your name? ");
-    let mut name = [0u8; 40];
+    let mut buf = [0u8; 64];
     let mut len = 0;
-    loop {
-        match baros::wait_key() {
-            b'\n' => break,
-            8 if len > 0 => {
-                len -= 1;
-                baros::write(&[8]);
-            }
-            k @ 0x20..=0x7e if len < name.len() => {
-                name[len] = k;
-                len += 1;
-                baros::write(&[k]);
-            }
-            _ => {}
+    while len < buf.len() && !buf[..len].contains(&b'\n') {
+        let n = baros::read(&mut buf[len..]);
+        if n == 0 {
+            break;
         }
+        len += n;
     }
-    println!();
-    let name = core::str::from_utf8(&name[..len]).unwrap_or("stranger");
-    let name = if name.trim().is_empty() { "stranger" } else { name.trim() };
+    let line = buf[..len].split(|&b| b == b'\n').next().unwrap_or(&[]);
+    let name = core::str::from_utf8(line).unwrap_or("").trim();
+    let name = if name.is_empty() { "stranger" } else { name };
     println!("Nice to meet you, {name}.");
 }

@@ -12,7 +12,6 @@ use core::fmt::{self, Write};
 
 pub const SYS_EXIT: u64 = 0;
 pub const SYS_WRITE: u64 = 1;
-pub const SYS_READ_KEY: u64 = 2;
 pub const SYS_YIELD: u64 = 3;
 pub const SYS_SLEEP: u64 = 4;
 pub const SYS_UPTIME: u64 = 5;
@@ -83,24 +82,6 @@ pub fn read(buf: &mut [u8]) -> usize {
     match syscall(SYS_READ, buf.as_mut_ptr() as u64, buf.len() as u64) {
         u64::MAX => 0,
         n => n as usize,
-    }
-}
-
-/// Next key typed into the terminal, if any (ASCII; '\n' for Enter, 8 for Backspace).
-pub fn read_key() -> Option<u8> {
-    match syscall(SYS_READ_KEY, 0, 0) {
-        0 => None,
-        k => Some(k as u8),
-    }
-}
-
-/// Blocks until a key arrives, letting other programs run meanwhile.
-pub fn wait_key() -> u8 {
-    loop {
-        if let Some(k) = read_key() {
-            return k;
-        }
-        yield_now();
     }
 }
 
